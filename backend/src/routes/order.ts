@@ -365,6 +365,7 @@ router.get('/history', async (req:Request , res:Response): Promise<void> => {
     client.release();
    }
 })
+
 router.delete("/:id",async( req:Request , res:Response): Promise<void> => {
   const {id: orderId} =  req.params; // shortcut of const orderId = req.params.id;
   if (!orderId || typeof orderId !== "string") {
