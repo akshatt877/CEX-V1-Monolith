@@ -13,6 +13,7 @@ import balanceRoutes from './routes/balance.js';
 import orderRoutes from './routes/order.js'
 import publicRoutes from './routes/public.js'
 import { dbPool } from './config/db.js';
+import { redisClient } from './config/redis.js';
 import { engine } from './engine/orderbook.js';
 
 
@@ -34,7 +35,7 @@ app.get('/health',(req,res)  => {
     });
 })
 
-//written in stage6 of application building where moving to in-memorhy db from cloud Db to fetch balance from db when server starts first time that's why syncing DB with our orderEngine
+//written in stage6 of application building where moving to in-memory db from cloud Db to fetch balance from db when server starts first time that's why syncing DB with our orderEngine
 
 async function syncEngineCache() {
     console.log("Pre-loading engine memory from cloud ledger.");

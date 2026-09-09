@@ -1,6 +1,7 @@
 import { Router, type Request, type Response } from "express";
 import { dbPool } from "../config/db.js";
-import { engine, type Order } from "../engine/orderbook.js";
+//import { engine, type Order } from "../engine/orderbook.js"; -> done so that the orders goes via redis connection 
+import {redisClient} from '../config/redis.js';
 import crypto from "crypto";
 import { parse } from "path";
 import type { promises } from "dns";
