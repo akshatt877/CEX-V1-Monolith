@@ -1,0 +1,119 @@
+import {redisClient} from '../config/redis.js';
+import {engine} from '../engine/orderbook.js';
+import {dbPool} from '../config/db.js';
+
+async function syncEngineCache(){
+    console.log("WORKER Pre-Loading engine memory from db...");
+    const client = await dbPool.connect();
+    try {
+        const queryText = `
+        SELECT b.user_id , s.symbol, b.total_amount , b.locked_amount
+        FROM balances b 
+        JOIN stocks s ON b.asset_id = s.id;
+        `;
+        const result = await client.query(queryText);
+
+        for(const row of result.rows){
+            const {user_id , symbol , total_amount , locked_amount} =  row;
+
+            engine.balances[user_id.toString()]![symbol] = {
+                available: parseFloat(total_amount) - parseFloat(locked_amount), 
+                locked: parseFloat(locked_amount),
+            };
+        }
+        console.log("WORKER In-memory DB populated successfully.");
+    }catch(error) {
+        console.error("WORKER failed to populate in-memory db engine" , error);
+        process.exit(1);
+    }finally {
+        client.release();
+    }
+}
+
+async function processOrderStream()  {
+    console.log("Worker Listening for orders on Redis stream 'orders:queue'...");
+
+    let lastId = '$';
+
+    while(true) {
+        try {
+            const stream = await redisClient.xread('BLOCK', 0 , 'STREAMS', 'orderrs:queue', lastId);
+
+            if(stream) {
+                const messages = stream[0]?.[1] ?? [];
+
+                for(const message of messages) {
+                    lastId = message[0];
+                    const filedValues = message[1];
+
+                    const orderDataIndex = filedValues.indexOf('orderData');
+                    const cancelDataIndex = filedValues.indexOf('cancelData');
+
+
+                    if(orderDataIndex !== -1) {
+                        const rawOrder = filedValues[orderDataIndex+1];
+                        const orderPayload = JSON.parse(rawOrder as string);
+
+                        console.log(`WORKER Pulled ${orderPayload.side} Order from Queue : ${orderPayload.qty} @ $${orderPayload.price}`);
+
+                        if(orderPayload.side === 'BUY'){
+                            engine.bids.push(orderPayload);
+                        }else {
+                            engine.asks.push(orderPayload);
+                        }
+
+                        const matches = engine.matchOrders();
+
+                        if(matches.length >0) {
+                            console.log(`[WORKER] MATCH FOUND! Executed ${matches.length} trades.`);
+                            
+                            //push each match to a new stream for the DB to process
+                            for(const match of matches) {
+                                await redisClient.xadd(
+                                    'trades:queue',
+                                    '*',
+                                    'tradeData',
+                                    JSON.stringify(match)
+                                );
+                            }
+                        }else {
+                            console.log(`[WORKER] Order resting in book.`);
+                        }
+
+                    }
+
+                    //A CANCEL REQUEST ARRIVED
+
+                        else if(cancelDataIndex !== -1){
+                            const rawCancel =  filedValues[cancelDataIndex +1];
+                            if (rawCancel === undefined) {
+                                console.error('[WORKER] Cancel request is missing payload.');
+                                continue;
+                            }
+                            const cancelPayload = JSON.parse(rawCancel);
+
+                            console.log(`[WORKER] Pulled CANCEL Request for Order ID: ${cancelPayload.orderId}`);
+
+                            try {
+                                engine.cancelOrder(cancelPayload.orderId, cancelPayload.symbol);
+                                console.log(`[WORKER] Successfully removed Order ${cancelPayload.orderId} from memory.`);
+                            }catch(err:any) {
+                                console.error(`[WORKER] Failed to cancel order in memory:` , err.message);
+                            }
+                        }
+                }
+            }
+        }catch (error) {
+            console.error("[WORKER] Redis Stream processing error:", error);
+            await new Promise(res => setTimeout(res,1000));
+        }
+    }
+}
+
+//Start the process
+ async function startWorker() {
+        await syncEngineCache();
+        await processOrderStream();
+    }
+
+    startWorker();
