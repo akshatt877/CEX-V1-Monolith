@@ -23,11 +23,11 @@ if(!connectionString){
 export const dbPool = new Pool({
     connectionString: process.env.DATABASE_URL,
     ssl:{
-        rejectUnauthorized:true, //Mandated by cloud providers like Neon for encrypted data transfer
+        rejectUnauthorized: process.env.DB_SSL_REJECT_UNAUTHORIZED === 'true',
     },
     max:10,
     idleTimeoutMillis:30000,
-    connectionTimeoutMillis: 10000,
+    connectionTimeoutMillis: 30000,
 })
 /*  this is for when we use locally started databse 
 manage reusable db connections effectively

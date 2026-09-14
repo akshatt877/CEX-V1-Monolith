@@ -2,11 +2,6 @@ import dotenv from 'dotenv';
 import path from 'path';
 import { fileURLToPath } from 'url';
 
-//Resolving environment vaiables from project root
-const __filename = fileURLToPath(import.meta.url);
-const __dirname = path.dirname(__filename);
-dotenv.config({path : path.resolve(__dirname,'../../.env')});
-
 import  express from 'express';
 import cors from 'cors';
 import balanceRoutes from './routes/balance.js';
@@ -15,6 +10,13 @@ import publicRoutes from './routes/public.js'
 import { dbPool } from './config/db.js';
 import { redisClient } from './config/redis.js';
 import { engine } from './engine/orderbook.js';
+import { setupWebSocket } from './websocket.js';
+import http from 'http';
+
+//Resolving environment vaiables from project root
+const __filename = fileURLToPath(import.meta.url);
+const __dirname = path.dirname(__filename);
+dotenv.config({path : path.resolve(__dirname,'../../.env')});
 
 
 const app = express();
@@ -81,11 +83,16 @@ app.get('/debug/engine', (req, res) => {
     });
 });
 
-app.listen(PORT, async ()=> {
-    await syncEngineCache(); //this triggers the msg of Pre-loading engine memroy
-    console.log("NexisCEX Engine Core listening live on the PORT");
-})
+//wrap express in a native Node HTTP Server
+const server = http.createServer(app);
 
+//Attaching websocket listeners
+setupWebSocket(server);
+
+server.listen(PORT, () => {
+    console.log(`[HTTP] Gateway listening on http://localhost: ${PORT}`)
+    console.log(`[WS] WebSocket server active on ws://localhost:${PORT}`);
+});
 
 /* 🔍 TEMPORARY  ROUTE
 app.get('/debug/users', async (req, res) => {

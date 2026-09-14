@@ -4,29 +4,34 @@ import {dbPool} from '../config/db.js';
 
 async function syncEngineCache(){
     console.log("WORKER Pre-Loading engine memory from db...");
-    const client = await dbPool.connect();
-    try {
-        const queryText = `
-        SELECT b.user_id , s.symbol, b.total_amount , b.locked_amount
-        FROM balances b 
-        JOIN stocks s ON b.asset_id = s.id;
-        `;
-        const result = await client.query(queryText);
+    while (true) {
+        let client;
+        try {
+            client = await dbPool.connect();
+            const queryText = `
+            SELECT b.user_id , s.symbol, b.total_amount , b.locked_amount
+            FROM balances b
+            JOIN stocks s ON b.asset_id = s.id;
+            `;
+            const result = await client.query(queryText);
 
-        for(const row of result.rows){
-            const {user_id , symbol , total_amount , locked_amount} =  row;
+            for(const row of result.rows){
+                const {user_id , symbol , total_amount , locked_amount} = row;
 
-            engine.balances[user_id.toString()]![symbol] = {
-                available: parseFloat(total_amount) - parseFloat(locked_amount), 
-                locked: parseFloat(locked_amount),
-            };
+                engine.initializeUserSpace(user_id.toString(), symbol);
+                engine.balances[user_id.toString()]![symbol] = {
+                    available: parseFloat(total_amount) - parseFloat(locked_amount),
+                    locked: parseFloat(locked_amount),
+                };
+            }
+            console.log("WORKER In-memory DB populated successfully.");
+            return;
+        } catch(error) {
+            console.error("WORKER failed to populate in-memory db engine; retrying...", error);
+            await new Promise(res => setTimeout(res, 2000));
+        } finally {
+            client?.release();
         }
-        console.log("WORKER In-memory DB populated successfully.");
-    }catch(error) {
-        console.error("WORKER failed to populate in-memory db engine" , error);
-        process.exit(1);
-    }finally {
-        client.release();
     }
 }
 
@@ -37,7 +42,7 @@ async function processOrderStream()  {
 
     while(true) {
         try {
-            const stream = await redisClient.xread('BLOCK', 0 , 'STREAMS', 'orderrs:queue', lastId);
+            const stream = await redisClient.xread('BLOCK', 0, 'STREAMS', 'orders:queue', lastId);
 
             if(stream) {
                 const messages = stream[0]?.[1] ?? [];
@@ -69,11 +74,18 @@ async function processOrderStream()  {
                             
                             //push each match to a new stream for the DB to process
                             for(const match of matches) {
+                                //combining match details with stockId from the original order
+                                const tradePayload = {
+                                    ...match,
+                                    stockId: orderPayload.stockId
+                                };
+
+                                //sending the combined payload to redis\
                                 await redisClient.xadd(
                                     'trades:queue',
                                     '*',
                                     'tradeData',
-                                    JSON.stringify(match)
+                                    JSON.stringify(tradePayload)
                                 );
                             }
                         }else {
