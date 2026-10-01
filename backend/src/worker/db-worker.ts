@@ -57,7 +57,7 @@ async function processTradeStream() {
   
           const {buyerId, sellerId, stockId , price , qty , buyerOrderId , sellerOrderId } = trade;
             const totalTradeValue = Number(price) * Number(qty);
-            const quoteAssetId = 9;
+            const quoteAssetId = 8;
 
             if(!buyerOrderId || !sellerOrderId) {
                 console.error("Missing order ID's engine sent:" , trade);
@@ -138,7 +138,7 @@ async function processTradeStream() {
             //(Unlocking funds, swapping the base and quote assets between buyer and seller)
 
             await client.query('COMMIT');
-            console.log(`[DB-WORKER] Trade settled in Postres : ${trade.qty} @ $${trade.price}`);
+            console.log(`[DB-WORKER] Trade settled in Postgres : ${trade.qty} @ $${trade.price}`);
 
             //Broadcast to WebSocket Clients regarding the Trade settled above this 
 

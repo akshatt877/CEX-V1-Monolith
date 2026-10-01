@@ -1,5 +1,5 @@
 import {redisClient} from '../config/redis.js';
-import {engine} from '../engine/orderbook.js';
+import {engine, OrderbookEngine} from '../engine/orderbook.js';
 import {dbPool} from '../config/db.js';
 
 async function syncEngineCache(){
@@ -122,6 +122,33 @@ async function processOrderStream()  {
     }
 }
 
+//this will be used to restore the order array when page refreshes
+async function hydratedOrderbookOnBoot() {
+    console.log("Worker Booting up.... Hydrating starts from PostgreSQL");
+    const client = await dbPool.connect();
+
+    try {
+        //fetch only open orders, sorted by type to maintain price-time priority
+        const result = await client.query(`
+            SELECT id,user_id,price,qty , filled_qty , side , type
+            FROM orders
+            WHERE status IN ('PENDING','PARTIALLY_FILLED')
+            ORDER BY created_at ASC
+        `);
+
+        //injecting them quietly  into the meomry arrays 
+        for(const row of result.rows){
+            engine.restoreRestingOrder(row);
+        }
+
+        console.log('WORKER Hydration complete. Restoredn${result.rows.length} resting orders to meomry.');
+    }catch(error){
+        console.error("FATAL-> failed to hydrate orderbook",error);
+        process.exit(1);
+    }finally{
+        client.release();
+    }
+}
 //Start the process
  async function startWorker() {
         await syncEngineCache();

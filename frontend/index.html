@@ -1,0 +1,30 @@
+<!DOCTYPE html>
+<html>
+<head>
+    <title>Live Exchange Feed</title>
+    <style>
+        body { font-family: monospace; background: #121212; color: #00ff00; padding: 20px; }
+        #feed { white-space: pre-wrap; font-size: 16px; }
+    </style>
+</head>
+<body>
+    <h2>Live Trade Feed 🔴</h2>
+    <div id="feed">Waiting for trades...</div>
+
+    <script>
+        // Connect to your Express server's port (change 3000 if needed)
+        const ws = new WebSocket('ws://localhost:3000');
+        const feed = document.getElementById('feed');
+
+        ws.onmessage = (event) => {
+            const data = JSON.parse(event.data);
+            if (data.type === 'TRADE_EXECUTED') {
+                const trade = data.data;
+                feed.innerHTML = `🔥 TRADE SETTLED: ${trade.qty} shares @ $${trade.price} \n` + feed.innerHTML;
+            } else {
+                feed.innerHTML = `> ${data.message} \n` + feed.innerHTML;
+            }
+        };
+    </script>
+</body>
+</html>

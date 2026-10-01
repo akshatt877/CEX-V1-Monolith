@@ -1,3 +1,5 @@
+import { timeStamp } from "node:console";
+
 export interface Order {
   id: string;
   userId: string;
@@ -197,6 +199,30 @@ export class OrderbookEngine {
     console.warn(`[ENGINE] Order ${orderId} not found in memory. It may have just executed.`);
     return false;
   }
+
+  //Used ONLY on server boot to rebuild the lost memory 
+public restoreRestingOrder(order:any){
+  const remainingQty = Number(order.qty) - Number(order.filled_qty);
+
+  const hydratedOrder = {
+    id:order.id.toString(),
+    userId: (order.user_id ?? order.userId).toString(),
+    price: Number(order.price),
+    qty: Number(remainingQty),
+    filled: Number(order.filled_qty ?? order.filled ?? 0),
+    side:order.side as "BUY" | "SELL",
+    type: (order.type ?? "LIMIT") as "LIMIT" | "MARKET"
+  };
+  
+
+  if(hydratedOrder.side === 'BUY'){
+    this.bids.push(hydratedOrder);
+    this.bids.sort((a,b) => b.price - a.price);
+  }else {
+    this.asks.push(hydratedOrder);
+    this.asks.sort((a,b) => a.price - b.price)
+  }
+}
 }
 
 //exporting a instance so my whole aplication shares the exact same memory space
