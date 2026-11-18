@@ -7,6 +7,7 @@ import cors from 'cors';
 import balanceRoutes from './routes/balance.js';
 import orderRoutes from './routes/order.js'
 import publicRoutes from './routes/public.js'
+import helpRoutes from './routes/help.js';
 import { dbPool } from './config/db.js';
 import { redisClient } from './config/redis.js';
 import { engine } from './engine/orderbook.js';
@@ -25,10 +26,11 @@ const PORT = process.env.PORT || 3000;
 app.use(cors()); //handles middleware
 app.use(express.json()); //parses incoming JSON payload
 
-//Mounting application routes
+// Mount application routes
 app.use('/api/balances',balanceRoutes);
 app.use('/api/orders',orderRoutes);
 app.use('/api/public',publicRoutes)
+app.use('/api/help', helpRoutes);
 
 //Health check route
 app.get('/health',(req,res)  => {
