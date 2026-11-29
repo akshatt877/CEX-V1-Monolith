@@ -21,6 +21,7 @@ coverage/
 .turbo/
 .cache/
 .parcel-cache/
+*.rdb
 
 # Logs
 *.log

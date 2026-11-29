@@ -141,7 +141,7 @@ async function hydratedOrderbookOnBoot() {
             engine.restoreRestingOrder(row);
         }
 
-        console.log('WORKER Hydration complete. Restoredn${result.rows.length} resting orders to meomry.');
+        console.log(`WORKER Hydration complete. Restored ${result.rows.length} resting orders to memory.`);
     }catch(error){
         console.error("FATAL-> failed to hydrate orderbook",error);
         process.exit(1);
@@ -152,6 +152,7 @@ async function hydratedOrderbookOnBoot() {
 //Start the process
  async function startWorker() {
         await syncEngineCache();
+        await hydratedOrderbookOnBoot();
         await processOrderStream();
     }
 

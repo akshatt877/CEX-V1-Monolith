@@ -110,10 +110,14 @@ npm run dev
 ```
 
 Open `http://localhost:3000` for the Next.js app unless the port is overridden.
+The backend defaults to port `3001` so it does not conflict with Next.js.
 
 ## Environment variables
 
-Create a local environment file from an example, if present, and do not commit credentials.
+Copy `.env.example` to `.env` for the backend and `frontend/.env.example` to
+`frontend/.env.local` for the frontend. Keep credentials in local environment
+files and do not commit them. The backend listens on port `3001` by default;
+the frontend's `NEXT_PUBLIC_API_BASE_URL` should point to that port.
 
 Backend variables used by the current implementation:
 

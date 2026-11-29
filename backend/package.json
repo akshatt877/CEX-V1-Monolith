@@ -7,7 +7,8 @@
     "dev:api": "tsx watch src/index.ts",
     "dev:engine": "tsx watch src/worker/worker.ts",
     "dev:db": "tsx watch src/worker/db-worker.ts",
-    "dev:all": "concurrently -n \"API,ENGINE,DB\" -c \"blue,green,magneta\" \"npm run dev:api\" \"npm run dev:engine\" \"npm run dev:db\""
+    "dev:mm": "tsx watch src/worker/market-maker.ts",
+    "dev:all": "concurrently -n \"API,ENGINE,DB,MM\" -c \"blue,green,magenta,cyan\" \"npm run dev:api\" \"npm run dev:engine\" \"npm run dev:db\" \"npm run dev:mm\""
   },
   "keywords": [],
   "author": "",

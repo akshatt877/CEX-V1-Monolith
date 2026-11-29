@@ -64,17 +64,6 @@ async function processTradeStream() {
                 throw new Error("Missing buyerOrderId or sellerOrderId in  payload");
             }
 
-            const stockResult = await client.query(`SELECT symbol FROM stocks WHERE id = $1`,[stockId]);
-            const symbol = stockResult.rows[0]?.symbol;
-
-            if(!symbol) throw new Error(`Stock Id ${stockId} not found in stocks table`);
-
-            await client.query(
-                ` INSERT INTO trades (buyer_id, seller_id , symbol , quantity,buyer_order_id,seller_order_id, price)
-                VALUES ($1, $2, $3, $4, $5, $6, $7)`,
-                [buyerId, sellerId , symbol , qty , buyerOrderId , sellerOrderId, price]
-            );
-            
             //inseting into fills
             await client.query(
                 `INSERT INTO fills (stock_id , price , qty, buy_order_id , sell_order_id)

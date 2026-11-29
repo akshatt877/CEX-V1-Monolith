@@ -39,7 +39,7 @@ function HelpButton({ slug, label }: { slug: HelpSlug; label: string }) {
     setLoading(true);
     setError("");
     try {
-      const response = await fetch(`${process.env.NEXT_PUBLIC_API_BASE_URL ?? "http://localhost:3000"}/api/help/${slug}`);
+      const response = await fetch(`${process.env.NEXT_PUBLIC_API_BASE_URL ?? "http://localhost:3001"}/api/help/${slug}`);
       if (!response.ok) throw new Error("Help content is unavailable");
       const payload = (await response.json()) as { article?: HelpArticle };
       if (!payload.article) throw new Error("Help content is unavailable");

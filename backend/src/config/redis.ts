@@ -7,13 +7,14 @@ import { fileURLToPath } from 'url';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
-dotenv.config({path: path.resolve(__dirname , '../../.env')});
+dotenv.config({path: path.resolve(__dirname , '../../../.env')});
 
 //for default redis port
 const redisUrl = process.env.REDIS_URL || 'redis://127.0.0.1:6379';
 
 export const  redisClient = new Redis(redisUrl, {
     maxRetriesPerRequest : null,
+    family: 4,
     retryStrategy(times: number){
         // to connect again if redis crashes
         return Math.min(times * 50 , 2000);

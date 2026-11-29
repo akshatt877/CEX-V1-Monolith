@@ -5,7 +5,7 @@ import { fileURLToPath } from 'url';
 //resolve directory paths for modern ES modules 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
-dotenv.config({path : path.resolve(__dirname, '../../../.end') });
+dotenv.config({path : path.resolve(__dirname, '../../../.env') });
 
 import {dbPool} from '../config/db.js';
 
@@ -18,7 +18,7 @@ async function seedDatabase() {
 
         //clear out  any old seed data and truncate in reverse order of foreign keys
         console.log("Cleaing old table records...");
-        await client.query('TRUNCATE TABLE fills,orders,balances,stocks,users CASCADE;');
+        await client.query('TRUNCATE TABLE fills,orders,balances,stocks,users RESTART IDENTITY CASCADE;');
 
         //2. SEED MOCK STOCKS/ASSETS
         console.log("Seeding system assets (Stocks)...");
@@ -34,6 +34,14 @@ async function seedDatabase() {
         const btcId = btcStock.rows[0].id;
         const hdfcId = hdfcStock.rows[0].id;
         const axisId = axisStock.rows[0].id;
+
+        // Seed Quote Cash Asset (ID 8 as referenced in order.ts and db-worker.ts)
+        await client.query(`
+          INSERT INTO stocks (id, title, symbol)
+          VALUES (8, 'USD Cash', 'USD')
+          ON CONFLICT (id) DO UPDATE SET title = EXCLUDED.title, symbol = EXCLUDED.symbol;
+        `);
+        await client.query(`SELECT setval('stocks_id_seq', (SELECT GREATEST(MAX(id), 8) FROM stocks));`);
         
         //3. Seed Mock users(storing dummy hashes for now);
         const userInsertQuery = `
@@ -55,13 +63,15 @@ async function seedDatabase() {
         VALUES ($1,$2,$3,$4);
         `;
 
-        //allocation to raman
-        await client.query(balanceInsertQuery,[ramanId,btcId,5.00000000,0.00000000]);
+        //allocation to raman (Crypto/Stocks + USD Cash) — large enough for market-maker ladders
+        await client.query(balanceInsertQuery,[ramanId,btcId,100.00000000,0.00000000]);
         await client.query(balanceInsertQuery,[ramanId,hdfcId,50000.00000000,0.00000000]);
+        await client.query(balanceInsertQuery,[ramanId,8,10000000.00000000,0.00000000]);
 
-        //allocation to akshat
-        await client.query(balanceInsertQuery,[akshatId,btcId,2.50000000, 0.0000000]);
+        //allocation to akshat (Crypto/Stocks + USD Cash) — large enough for market-maker ladders
+        await client.query(balanceInsertQuery,[akshatId,btcId,100.00000000, 0.0000000]);
         await client.query(balanceInsertQuery,[akshatId,axisId,10000.00000000,0.00000000]);
+        await client.query(balanceInsertQuery,[akshatId,8,10000000.00000000,0.00000000]);
 
         await client.query('COMMIT');
         console.log("Seeding Successfull! Test environment populated");

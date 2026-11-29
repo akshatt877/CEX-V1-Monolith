@@ -21,9 +21,14 @@ dotenv.config({path : path.resolve(__dirname,'../../.env')});
 
 
 const app = express();
-const PORT = process.env.PORT || 3000;
+const PORT = process.env.PORT || 3001;
 
-app.use(cors()); //handles middleware
+// Allow requests from both the Next.js dev server and production build
+app.use(cors({
+  origin: ['http://localhost:3000', 'http://localhost:3001', 'http://127.0.0.1:3001'],
+  methods: ['GET', 'POST', 'DELETE', 'OPTIONS'],
+  allowedHeaders: ['Content-Type'],
+}));
 app.use(express.json()); //parses incoming JSON payload
 
 // Mount application routes
@@ -91,9 +96,10 @@ const server = http.createServer(app);
 //Attaching websocket listeners
 setupWebSocket(server);
 
-server.listen(PORT, () => {
-    console.log(`[HTTP] Gateway listening on http://localhost: ${PORT}`)
+server.listen(PORT, async () => {
+    console.log(`[HTTP] Gateway listening on http://localhost:${PORT}`);
     console.log(`[WS] WebSocket server active on ws://localhost:${PORT}`);
+    await syncEngineCache();
 });
 
 /* 🔍 TEMPORARY  ROUTE

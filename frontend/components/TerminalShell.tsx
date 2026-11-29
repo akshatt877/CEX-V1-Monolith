@@ -68,6 +68,7 @@ export function TerminalShell() {
   const [orderType, setOrderType] = useState<"LIMIT" | "MARKET">("LIMIT");
   const [percentage, setPercentage] = useState(25);
   const [notice, setNotice] = useState("");
+  const [noticeType, setNoticeType] = useState<"info" | "error">("info");
   const [chartView, setChartView] = useState<"Candles" | "Depth">("Candles");
   const [showIndicators, setShowIndicators] = useState(false);
   const [showCompare, setShowCompare] = useState(false);
@@ -90,14 +91,38 @@ export function TerminalShell() {
     window.addEventListener("market-feed:select-price", selectPrice);
     return () => window.removeEventListener("market-feed:select-price", selectPrice);
   }, [setValue]);
-  const placeOrder = (values: OrderValues) => {
-    const available = side === "BUY" ? 12480 : 0.84;
-    if ((side === "BUY" ? values.price * values.amount : values.amount) > available) {
-      setNotice(`Insufficient ${side === "BUY" ? "USDT" : "BTC"} balance for this demo order.`);
-      return;
+  const placeOrder = async (values: OrderValues) => {
+    setNotice("Submitting order…");
+    setNoticeType("info");
+    try {
+      const res = await fetch(
+        `${process.env.NEXT_PUBLIC_API_BASE_URL ?? "http://localhost:3001"}/api/orders`,
+        {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            userId: 1,          // seeded demo user (Raman)
+            stockId: 1,         // BTC
+            side,
+            type: orderType,
+            price: values.price,
+            qty: values.amount,
+          }),
+        }
+      );
+      const payload = await res.json();
+      if (!res.ok) {
+        setNoticeType("error");
+        setNotice(`Order rejected: ${payload.error ?? res.statusText}`);
+        return;
+      }
+      setOpenOrders((orders) => [...orders, { ...values, id: Date.now(), side }]);
+      setNoticeType("info");
+      setNotice(`✓ Order #${payload.orderId ?? "?"} submitted — pending match in engine.`);
+    } catch (err) {
+      setNoticeType("error");
+      setNotice("Network error — is the backend running on port 3000?");
     }
-    setOpenOrders((orders) => [...orders, { ...values, id: Date.now(), side }]);
-    setNotice("Order placed and pending. It is not filled until a TRADE_EXECUTED event arrives.");
   };
   const fillFromBook = (bookPrice: string) => {
     if (bookPrice !== "—") {
