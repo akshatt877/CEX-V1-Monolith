@@ -1,97 +1,120 @@
-import {Router ,type Request ,type Response} from 'express';
+import { Router, type Request, type Response } from 'express';
 import { dbPool } from '../config/db.js';
-import { engine } from '../engine/orderbook.js';
-
+import { redisClient } from '../config/redis.js';
 
 const router = Router();
 
-//GET: Public Orderbook Depth
-router.get('/orderbook/:symbol' , (req:  Request , res: Response)=> {
-    const {symbol} =req.params;
-    
-    if(!symbol){
-        res.status(400).json({
-            error: "Missing Symbol field is required",
-        });
-        return;
-    }
-
-    //fetching raw bids and asks from the in-memory engine
-    const rawBids = engine.bids;
-    const rawAsks = engine.asks;
-
-    //Helper function to group orders by price and sum of the remaining quantities
-    const aggregateOrders = (orders:any[]) => {
-        const depthMap : Record<number, number> = {}; //this stores the totalPrice of the total remainingQty -> helps to publish multiple trade quantity on same price together 
-
-        for(const order of orders){
-            const remainingQty = order.qty - order.filled;
-            if(remainingQty > 0){
-                if(depthMap[order.price] === undefined){
-                    depthMap[order.price] = 0;
-                }
-                depthMap[order.price]! += remainingQty;
-            }
-        }
-
-        //converting the map back into an array of objects
-        return Object.entries(depthMap).map(([price,totalQty])=> ({
-            price: parseFloat(price),
-            totalQty:  totalQty,
-        }));
-    };
-
-    //SumUp and sort the liquidity
-    //Bids are sorted highest price first
-    const aggregateBids = aggregateOrders(rawBids).sort((a,b) => b.price - a.price);
-
-    //asks are  sorted based on lower price first 
-    const aggregateAsks = aggregateOrders(rawAsks).sort((a,b) => a.price - b.price); 
-
-    return res.status(200).json({
-        symbol,
-        bids: aggregateAsks,
-        asks: aggregateBids
-    });
+router.get('/markets', async (_req: Request, res: Response) => {
+  try {
+    const marketsResult = await dbPool.query(
+      `SELECT
+         m.id AS "marketId",
+         m.symbol,
+         base.symbol AS "baseAsset",
+         quote.symbol AS "quoteAsset",
+         m.price_precision AS "pricePrecision",
+         m.qty_precision AS "qtyPrecision",
+         latest.price AS "lastPrice",
+         latest.executed_at AS "lastTradeAt"
+       FROM markets m
+       JOIN stocks base ON base.id = m.base_asset_id
+       JOIN stocks quote ON quote.id = m.quote_asset_id
+       LEFT JOIN LATERAL (
+         SELECT price, executed_at
+         FROM trades
+         WHERE market_id = m.id
+         ORDER BY executed_at DESC
+         LIMIT 1
+       ) latest ON TRUE
+       WHERE m.status = 'ACTIVE'
+       ORDER BY m.symbol`,
+    );
+    res.status(200).json({ markets: marketsResult.rows });
+  } catch (error) {
+    console.error('Error fetching markets:', error);
+    res.status(500).json({ error: 'Server error fetching markets' });
+  }
 });
 
-//GET: Public Trade history
+router.get('/orderbook/:marketId', async (req: Request, res: Response) => {
+  const marketId = Number(req.params.marketId);
+  if (!Number.isSafeInteger(marketId) || marketId <= 0) {
+    res.status(400).json({ error: 'A valid marketId is required' });
+    return;
+  }
 
-router.get('/trades/:symbol',async (req:Request, res: Response) => {
-    const {symbol} = req.params;
-
-    if(!symbol){
-        res.status(400).json({
-            error: "Missing Symbol field is required",
-        });
-        return;
+  try {
+    const marketResult = await dbPool.query(
+      `SELECT id, symbol
+       FROM markets
+       WHERE id = $1 AND status = 'ACTIVE'`,
+      [marketId],
+    );
+    const market = marketResult.rows[0];
+    if (!market) {
+      res.status(404).json({ error: 'Market not found' });
+      return;
     }
 
-    const client = await dbPool.connect();
-    try {
-        await client.query("BEGIN");
+    const snapshot = await redisClient.get(`orderbook:${marketId}`);
+    const book = snapshot
+      ? (JSON.parse(snapshot) as {
+          bids: Array<{ price: string; totalQty: string }>;
+          asks: Array<{ price: string; totalQty: string }>;
+        })
+      : { bids: [], asks: [] };
 
-        const tradeQuery = `SELECT price, quantity , executed_at
-        FROM trades
-        WHERE symbol = $1
-        ORDER BY executed_at DESC
-        LIMIT 50;
-        `;
+    res.status(200).json({
+      marketId,
+      symbol: market.symbol,
+      bids: book.bids,
+      asks: book.asks,
+    });
+  } catch (error) {
+    console.error('Error fetching order book:', error);
+    res.status(500).json({ error: 'Server error fetching order book' });
+  }
+});
 
-        const tradesResult = await client.query(tradeQuery, [symbol]);
+router.get('/trades/:marketId', async (req: Request, res: Response) => {
+  const marketId = Number(req.params.marketId);
+  if (!Number.isSafeInteger(marketId) || marketId <= 0) {
+    res.status(400).json({ error: 'A valid marketId is required' });
+    return;
+  }
 
-        return res.status(200).json({
-            success: true,
-            trades: tradesResult.rows
-        });
-    }catch(error){
-        console.error("Error fetching  trades:", error);
-        return res.status(500).json({
-            error:"Server error fetching trades"
-        });
-    }finally {
-        client.release();
+  try {
+    const marketResult = await dbPool.query(
+      `SELECT id, symbol
+       FROM markets
+       WHERE id = $1 AND status = 'ACTIVE'`,
+      [marketId],
+    );
+    const market = marketResult.rows[0];
+    if (!market) {
+      res.status(404).json({ error: 'Market not found' });
+      return;
     }
+
+    const tradesResult = await dbPool.query(
+      `SELECT price, quantity, executed_at
+       FROM trades
+       WHERE market_id = $1
+       ORDER BY executed_at DESC
+       LIMIT 50`,
+      [marketId],
+    );
+
+    res.status(200).json({
+      success: true,
+      marketId,
+      symbol: market.symbol,
+      trades: tradesResult.rows,
+    });
+  } catch (error) {
+    console.error('Error fetching trades:', error);
+    res.status(500).json({ error: 'Server error fetching trades' });
+  }
 });
 
 export default router;

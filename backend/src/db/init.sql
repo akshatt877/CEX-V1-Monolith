@@ -1,73 +1,201 @@
-
---schema file 
-
-DROP TABLE IF EXISTS fills CASCADE;
-DROP TABLE IF EXISTS orders CASCADE;
-DROP TABLE IF EXISTS balances CASCADE;
-DROP TABLE IF EXISTS stocks CASCADE;
-DROP TABLE IF EXISTS users CASCADE;
-
---USERS TABLE 
-CREATE TABLE users (
+CREATE TABLE IF NOT EXISTS users (
     id SERIAL PRIMARY KEY,
     username VARCHAR(50) UNIQUE NOT NULL,
-    password_hash VARCHAR(256) NOT NULL, --never store raw passwords
+    password_hash VARCHAR(256) NOT NULL,
     created_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP
 );
 
---STOCKS TABLE
-CREATE TABLE stocks (
+CREATE TABLE IF NOT EXISTS stocks (
     id SERIAL PRIMARY KEY,
     title VARCHAR(100) NOT NULL,
-    symbol VARCHAR(10) UNIQUE NOT NULL --eg AXIS , HDFC, BTC
+    symbol VARCHAR(10) UNIQUE NOT NULL
 );
 
---BALANCE TABLE(THE LEDGER) -> To track how much money or stokcs the user holds
-CREATE TABLE balances (
+CREATE TABLE IF NOT EXISTS balances (
     user_id INT REFERENCES users(id) ON DELETE RESTRICT,
     asset_id INT REFERENCES stocks(id) ON DELETE RESTRICT,
-    total_amount NUMERIC(28,8) NOT NULL DEFAULT 0.00000000,
-    locked_amount NUMERIC(28,8) NOT NULL DEFAULT 0.00000000, --funds placed in the orders currently
-    PRIMARY KEY (user_id, asset_id),  
-    /*prevents a user from having two separate BTC balances, which would break my math completely.*/
-
-    --edge cases similar to the base conditions
+    total_amount NUMERIC(28,8) NOT NULL DEFAULT 0,
+    locked_amount NUMERIC(28,8) NOT NULL DEFAULT 0,
+    PRIMARY KEY (user_id, asset_id),
     CONSTRAINT check_total_positive CHECK (total_amount >= 0),
     CONSTRAINT check_locked_positive CHECK (locked_amount >= 0),
     CONSTRAINT check_locked_le_total CHECK (total_amount >= locked_amount)
 );
 
---ORDERS TABLE
-CREATE TABLE orders (
+CREATE TABLE IF NOT EXISTS markets (
+    id SERIAL PRIMARY KEY,
+    symbol VARCHAR(30) UNIQUE NOT NULL,
+    base_asset_id INT NOT NULL REFERENCES stocks(id) ON DELETE RESTRICT,
+    quote_asset_id INT NOT NULL REFERENCES stocks(id) ON DELETE RESTRICT,
+    price_precision SMALLINT NOT NULL DEFAULT 8 CHECK (price_precision BETWEEN 0 AND 18),
+    qty_precision SMALLINT NOT NULL DEFAULT 8 CHECK (qty_precision BETWEEN 0 AND 18),
+    status VARCHAR(16) NOT NULL DEFAULT 'ACTIVE'
+        CHECK (status IN ('ACTIVE', 'INACTIVE')),
+    CONSTRAINT check_market_assets_differ CHECK (base_asset_id <> quote_asset_id),
+    CONSTRAINT unique_market_assets UNIQUE (base_asset_id, quote_asset_id)
+);
+
+CREATE TABLE IF NOT EXISTS orders (
     id SERIAL PRIMARY KEY,
     user_id INT REFERENCES users(id) ON DELETE CASCADE,
     stock_id INT REFERENCES stocks(id) ON DELETE CASCADE,
+    market_id INT REFERENCES markets(id) ON DELETE RESTRICT,
     side VARCHAR(4) NOT NULL CONSTRAINT check_order_side CHECK (side IN ('BUY', 'SELL')),
-    type VARCHAR(6) NOT NULL CONSTRAINT check_order_type CHECK (type IN ('LIMIT','MARKET')),
+    type VARCHAR(6) NOT NULL CONSTRAINT check_order_type CHECK (type IN ('LIMIT', 'MARKET')),
     price NUMERIC(28,8) NOT NULL,
     qty NUMERIC(28,8) NOT NULL,
-    filled_qty NUMERIC(28,8) NOT NULL DEFAULT 0.00000000, -- Fixed: default numeric value instead of string 'PENDING'
-    status VARCHAR(20) NOT NULL DEFAULT 'PENDING' 
-        CONSTRAINT check_order_status CHECK (status IN('PENDING','PARTIALLY_FILLED', 'FILLED', 'CANCELLED')), -- Fixed: changed semicolon to comma
+    quote_amount NUMERIC(28,8),
+    filled_qty NUMERIC(28,8) NOT NULL DEFAULT 0,
+    status VARCHAR(20) NOT NULL DEFAULT 'PENDING'
+        CONSTRAINT check_order_status CHECK (
+            status IN ('PENDING', 'PARTIALLY_FILLED', 'FILLED', 'CANCELLED')
+        ),
     created_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP,
-
     CONSTRAINT check_qty_positive CHECK (qty > 0),
     CONSTRAINT check_filled_qty CHECK (filled_qty <= qty)
 );
 
---FILLS /TRADES TABLE (IMMUTABLE EXECUTION HISTORY)
-CREATE TABLE fills (
+ALTER TABLE orders
+    ADD COLUMN IF NOT EXISTS market_id INT REFERENCES markets(id) ON DELETE RESTRICT;
+
+ALTER TABLE orders
+    ADD COLUMN IF NOT EXISTS quote_amount NUMERIC(28,8);
+
+ALTER TABLE orders
+    DROP CONSTRAINT IF EXISTS check_qty_positive;
+ALTER TABLE orders
+    ADD CONSTRAINT check_qty_positive CHECK (
+        (type = 'MARKET' AND side = 'BUY'
+         AND quote_amount IS NOT NULL AND quote_amount > 0)
+        OR qty > 0
+    );
+
+ALTER TABLE orders
+    DROP CONSTRAINT IF EXISTS check_filled_qty;
+ALTER TABLE orders
+    ADD CONSTRAINT check_filled_qty CHECK (
+        (type = 'MARKET' AND side = 'BUY') OR filled_qty <= qty
+    );
+
+ALTER TABLE orders
+    DROP CONSTRAINT IF EXISTS check_market_buy_quote_amount;
+ALTER TABLE orders
+    ADD CONSTRAINT check_market_buy_quote_amount CHECK (
+        (type = 'MARKET' AND side = 'BUY'
+         AND quote_amount IS NOT NULL AND quote_amount > 0)
+        OR ((type <> 'MARKET' OR side <> 'BUY') AND quote_amount IS NULL)
+    );
+
+CREATE TABLE IF NOT EXISTS fills (
     id SERIAL PRIMARY KEY,
     stock_id INT REFERENCES stocks(id) ON DELETE RESTRICT,
-    price NUMERIC (28,8) NOT NULL,
+    market_id INT REFERENCES markets(id) ON DELETE RESTRICT,
+    price NUMERIC(28,8) NOT NULL,
     qty NUMERIC(28,8) NOT NULL,
     buy_order_id INT REFERENCES orders(id) ON DELETE RESTRICT,
     sell_order_id INT REFERENCES orders(id) ON DELETE RESTRICT,
-    executed_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP -- Fixed: added DEFAULT keyword
+    executed_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP
 );
 
---DATABASE INDEX FOR SPEED
---Prevents slow linear table scans when looking up data
-CREATE INDEX idx_orders_user ON orders(user_id); --making an index for user_id inside orders table 
-CREATE INDEX idx_orders_status ON orders(status);
-CREATE INDEX idx_fills_stock ON fills(stock_id);
+ALTER TABLE fills
+    ADD COLUMN IF NOT EXISTS market_id INT REFERENCES markets(id) ON DELETE RESTRICT;
+
+CREATE TABLE IF NOT EXISTS trades (
+    id SERIAL PRIMARY KEY,
+    market_id INT REFERENCES markets(id) ON DELETE RESTRICT,
+    buyer_id INT NOT NULL REFERENCES users(id) ON DELETE RESTRICT,
+    seller_id INT NOT NULL REFERENCES users(id) ON DELETE RESTRICT,
+    symbol VARCHAR(30) NOT NULL,
+    quantity NUMERIC(28,8) NOT NULL CHECK (quantity > 0),
+    buyer_order_id INT NOT NULL REFERENCES orders(id) ON DELETE RESTRICT,
+    seller_order_id INT NOT NULL REFERENCES orders(id) ON DELETE RESTRICT,
+    price NUMERIC(28,8) NOT NULL CHECK (price > 0),
+    executed_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP
+);
+
+ALTER TABLE trades
+    ADD COLUMN IF NOT EXISTS market_id INT REFERENCES markets(id) ON DELETE RESTRICT;
+
+ALTER TABLE trades
+    ALTER COLUMN market_id DROP NOT NULL;
+
+UPDATE orders o
+SET market_id = NULL
+FROM markets m
+WHERE o.market_id = m.id
+  AND NOT EXISTS (
+      SELECT 1
+      FROM balances b
+      WHERE b.user_id = o.user_id
+        AND b.asset_id = m.quote_asset_id
+  );
+
+UPDATE orders o
+SET filled_qty = GREATEST(o.filled_qty, LEAST(o.qty, execution.filled_qty)),
+    status = CASE
+        WHEN GREATEST(o.filled_qty, LEAST(o.qty, execution.filled_qty)) >= o.qty
+            THEN 'FILLED'
+        ELSE 'PARTIALLY_FILLED'
+    END
+FROM (
+    SELECT order_id, SUM(quantity) AS filled_qty
+    FROM (
+        SELECT buyer_order_id AS order_id, quantity FROM trades
+        UNION ALL
+        SELECT seller_order_id AS order_id, quantity FROM trades
+    ) trade_orders
+    GROUP BY order_id
+) execution
+WHERE o.id = execution.order_id
+  AND o.status IN ('PENDING', 'PARTIALLY_FILLED')
+  AND execution.filled_qty > 0;
+
+UPDATE fills f
+SET market_id = NULL
+FROM orders buy_order, orders sell_order
+WHERE f.market_id IS NOT NULL
+  AND buy_order.id = f.buy_order_id
+  AND sell_order.id = f.sell_order_id
+  AND (
+      buy_order.market_id IS DISTINCT FROM sell_order.market_id
+      OR f.market_id IS DISTINCT FROM buy_order.market_id
+  );
+
+UPDATE fills f
+SET market_id = buy_order.market_id
+FROM orders buy_order, orders sell_order
+WHERE f.market_id IS NULL
+  AND buy_order.id = f.buy_order_id
+  AND sell_order.id = f.sell_order_id
+  AND buy_order.market_id IS NOT NULL
+  AND buy_order.market_id = sell_order.market_id;
+
+UPDATE trades t
+SET market_id = NULL
+FROM orders buyer_order, orders seller_order
+WHERE t.market_id IS NOT NULL
+  AND buyer_order.id = t.buyer_order_id
+  AND seller_order.id = t.seller_order_id
+  AND (
+      buyer_order.market_id IS DISTINCT FROM seller_order.market_id
+      OR t.market_id IS DISTINCT FROM buyer_order.market_id
+  );
+
+UPDATE trades t
+SET market_id = buyer_order.market_id
+FROM orders buyer_order, orders seller_order
+WHERE t.market_id IS NULL
+  AND buyer_order.id = t.buyer_order_id
+  AND seller_order.id = t.seller_order_id
+  AND buyer_order.market_id IS NOT NULL
+  AND buyer_order.market_id = seller_order.market_id;
+
+CREATE INDEX IF NOT EXISTS idx_orders_user ON orders(user_id);
+CREATE INDEX IF NOT EXISTS idx_orders_status ON orders(status);
+CREATE INDEX IF NOT EXISTS idx_orders_market_status ON orders(market_id, status);
+CREATE INDEX IF NOT EXISTS idx_fills_stock ON fills(stock_id);
+CREATE INDEX IF NOT EXISTS idx_fills_market ON fills(market_id);
+CREATE INDEX IF NOT EXISTS idx_trades_market_executed
+    ON trades(market_id, executed_at DESC);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_trades_order_pair
+    ON trades(buyer_order_id, seller_order_id);

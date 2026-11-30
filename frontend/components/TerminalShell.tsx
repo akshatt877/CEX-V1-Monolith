@@ -1122,7 +1122,7 @@ export function TerminalShell() {
 
       {pageError && activePage !== "Home" && (
         <p className="order-notice" role="alert">
-          Backend data unavailable: {pageError}
+          {pageError}
         </p>
       )}
 

@@ -19,7 +19,7 @@ async function runMigration(){
 
     try {
         //2. Reading the raw text contents of the  SQL script synchronously
-        console.log("Reading schema definitions from : ${sqlScriptPath}");
+        console.log(`Reading schema definitions from: ${sqlScriptPath}`);
         const sqlQueries = fs.readFileSync(sqlScriptPath,"utf8");
 
         //3. Request and establish a live client connection from our dbPool
@@ -43,6 +43,7 @@ async function runMigration(){
     }catch(error) {
         console.error("Migration lifecycle failed");
         console.error(error);
+        process.exitCode = 1;
     }finally {
         //Close the pool completely so that NOdejs terminal p[rocess can exit gracefully]
         await dbPool.end();

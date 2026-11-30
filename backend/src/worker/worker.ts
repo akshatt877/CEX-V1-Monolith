@@ -1,5 +1,6 @@
+import Big from 'big.js';
 import {redisClient} from '../config/redis.js';
-import {engine, OrderbookEngine} from '../engine/orderbook.js';
+import {engine, type Order} from '../engine/orderbook.js';
 import {dbPool} from '../config/db.js';
 
 async function syncEngineCache(){
@@ -20,8 +21,8 @@ async function syncEngineCache(){
 
                 engine.initializeUserSpace(user_id.toString(), symbol);
                 engine.balances[user_id.toString()]![symbol] = {
-                    available: parseFloat(total_amount) - parseFloat(locked_amount),
-                    locked: parseFloat(locked_amount),
+                    available: new Big(total_amount).minus(locked_amount).toString(),
+                    locked: new Big(locked_amount).toString(),
                 };
             }
             console.log("WORKER In-memory DB populated successfully.");
@@ -33,6 +34,23 @@ async function syncEngineCache(){
             client?.release();
         }
     }
+}
+
+async function storeAndPublishOrderBook(marketId: string, symbol: string) {
+    const snapshot = {
+        ...engine.getDepthSnapshot(marketId),
+        symbol
+    };
+    const serializedSnapshot = JSON.stringify(snapshot);
+
+    await redisClient.set(`orderbook:${marketId}`, serializedSnapshot);
+    await redisClient.publish(
+        'orderbook-updates',
+        JSON.stringify({
+            type: 'ORDERBOOK_SNAPSHOT',
+            data: snapshot
+        })
+    );
 }
 
 async function processOrderStream()  {
@@ -57,17 +75,42 @@ async function processOrderStream()  {
 
                     if(orderDataIndex !== -1) {
                         const rawOrder = filedValues[orderDataIndex+1];
-                        const orderPayload = JSON.parse(rawOrder as string);
+                        const orderPayload = JSON.parse(rawOrder as string) as Order & {
+                            stockId: string;
+                            marketSymbol?: string;
+                            quoteAmount?: string | null;
+                            qtyPrecision: number;
+                        };
+                        const marketId = String(orderPayload.marketId);
+                        const marketSymbol = String(orderPayload.marketSymbol ?? marketId);
 
                         console.log(`WORKER Pulled ${orderPayload.side} Order from Queue : ${orderPayload.qty} @ $${orderPayload.price}`);
 
-                        if(orderPayload.side === 'BUY'){
-                            engine.bids.push(orderPayload);
-                        }else {
-                            engine.asks.push(orderPayload);
-                        }
-
-                        const matches = engine.matchOrders();
+                        const matches =
+                            orderPayload.type === 'MARKET'
+                                ? engine.executeMarketOrder({
+                                    id: String(orderPayload.id),
+                                    userId: String(orderPayload.userId),
+                                    marketId,
+                                    side: orderPayload.side,
+                                    qty: String(orderPayload.qty),
+                                    ...(orderPayload.quoteAmount
+                                        ? { quoteAmount: orderPayload.quoteAmount }
+                                        : {}),
+                                    qtyPrecision: Number(orderPayload.qtyPrecision),
+                                })
+                                : (() => {
+                                    engine.addOrder({
+                                        ...orderPayload,
+                                        id: String(orderPayload.id),
+                                        userId: String(orderPayload.userId),
+                                        marketId,
+                                        price: String(orderPayload.price),
+                                        qty: String(orderPayload.qty),
+                                        filled: String(orderPayload.filled ?? '0')
+                                    });
+                                    return engine.matchOrders(marketId);
+                                })();
 
                         if(matches.length >0) {
                             console.log(`[WORKER] MATCH FOUND! Executed ${matches.length} trades.`);
@@ -77,7 +120,8 @@ async function processOrderStream()  {
                                 //combining match details with stockId from the original order
                                 const tradePayload = {
                                     ...match,
-                                    stockId: orderPayload.stockId
+                                    stockId: orderPayload.stockId,
+                                    marketId
                                 };
 
                                 //sending the combined payload to redis\
@@ -89,8 +133,27 @@ async function processOrderStream()  {
                                 );
                             }
                         }else {
-                            console.log(`[WORKER] Order resting in book.`);
+                            console.log(
+                                orderPayload.type === 'MARKET'
+                                    ? '[WORKER] Market order found no liquidity; its unfilled amount will be released.'
+                                    : '[WORKER] Order resting in book.'
+                            );
                         }
+
+                        if (orderPayload.type === 'MARKET') {
+                            await redisClient.xadd(
+                                'trades:queue',
+                                '*',
+                                'marketOrderResult',
+                                JSON.stringify({
+                                    orderId: String(orderPayload.id),
+                                    userId: String(orderPayload.userId),
+                                    marketId,
+                                })
+                            );
+                        }
+
+                        await storeAndPublishOrderBook(marketId, marketSymbol);
 
                     }
 
@@ -107,8 +170,37 @@ async function processOrderStream()  {
                             console.log(`[WORKER] Pulled CANCEL Request for Order ID: ${cancelPayload.orderId}`);
 
                             try {
-                                engine.cancelOrder(cancelPayload.orderId, cancelPayload.symbol);
-                                console.log(`[WORKER] Successfully removed Order ${cancelPayload.orderId} from memory.`);
+                                const side = cancelPayload.side === 'BUY' || cancelPayload.side === 'SELL'
+                                    ? cancelPayload.side
+                                    : undefined;
+                                const marketId = cancelPayload.marketId
+                                    ? String(cancelPayload.marketId)
+                                    : undefined;
+                                const cancelled = engine.cancelOrder(
+                                    String(cancelPayload.orderId),
+                                    side,
+                                    marketId
+                                );
+                                if (!cancelled) {
+                                    console.warn(`[WORKER] Order ${cancelPayload.orderId} was not resting in memory.`);
+                                }
+                                await redisClient.xadd(
+                                    'trades:queue',
+                                    '*',
+                                    'cancelData',
+                                    JSON.stringify(cancelPayload)
+                                );
+                                if (marketId) {
+                                    const marketResult = await dbPool.query(
+                                        'SELECT symbol FROM markets WHERE id = $1',
+                                        [marketId]
+                                    );
+                                    const marketSymbol = marketResult.rows[0]?.symbol;
+                                    if (marketSymbol) {
+                                        await storeAndPublishOrderBook(marketId, marketSymbol);
+                                    }
+                                }
+                                console.log(`[WORKER] Cancel request processed for order ${cancelPayload.orderId}.`);
                             }catch(err:any) {
                                 console.error(`[WORKER] Failed to cancel order in memory:` , err.message);
                             }
@@ -130,10 +222,13 @@ async function hydratedOrderbookOnBoot() {
     try {
         //fetch only open orders, sorted by type to maintain price-time priority
         const result = await client.query(`
-            SELECT id,user_id,price,qty , filled_qty , side , type
-            FROM orders
-            WHERE status IN ('PENDING','PARTIALLY_FILLED')
-            ORDER BY created_at ASC
+            SELECT o.id, o.user_id, o.market_id, o.price, o.qty,
+                   o.filled_qty, o.side, o.type
+            FROM orders o
+            JOIN markets m ON m.id = o.market_id AND m.status = 'ACTIVE'
+            WHERE o.status IN ('PENDING','PARTIALLY_FILLED')
+              AND o.type = 'LIMIT'
+            ORDER BY o.created_at ASC
         `);
 
         //injecting them quietly  into the meomry arrays 
@@ -141,7 +236,16 @@ async function hydratedOrderbookOnBoot() {
             engine.restoreRestingOrder(row);
         }
 
-        console.log('WORKER Hydration complete. Restoredn${result.rows.length} resting orders to meomry.');
+        const markets = await client.query(
+            `SELECT id, symbol
+             FROM markets
+             WHERE status = 'ACTIVE'`
+        );
+        for (const market of markets.rows) {
+            await storeAndPublishOrderBook(String(market.id), market.symbol);
+        }
+
+        console.log(`WORKER Hydration complete. Restored ${result.rows.length} resting orders to memory.`);
     }catch(error){
         console.error("FATAL-> failed to hydrate orderbook",error);
         process.exit(1);
@@ -152,6 +256,7 @@ async function hydratedOrderbookOnBoot() {
 //Start the process
  async function startWorker() {
         await syncEngineCache();
+     await hydratedOrderbookOnBoot();
         await processOrderStream();
     }
 

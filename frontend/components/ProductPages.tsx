@@ -166,7 +166,7 @@ function HelpButton({ slug, label }: { slug: HelpSlug; label: string }) {
                 <p className="eyebrow">HELP CENTER</p>
                 <h2>Unable to load guidance</h2>
                 <p className="modal-error">
-                  {error}. Start the backend or configure its API address.
+                  {error}
                 </p>
               </>
             ) : (

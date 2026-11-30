@@ -1,5 +1,7 @@
 const configuredApiBaseUrl =
   process.env.NEXT_PUBLIC_API_BASE_URL ?? "http://localhost:3000";
+const API_UNAVAILABLE_MESSAGE =
+  "Database is currently unavailable. Please try again later.";
 const localApiPorts = Array.from({ length: 11 }, (_, index) => 3000 + index);
 const localHosts = new Set(["localhost", "127.0.0.1", "::1", "[::1]"]);
 
@@ -67,9 +69,7 @@ async function findHealthyApiBaseUrl(): Promise<string> {
     }
   }
 
-  throw new Error(
-    `Backend API unavailable. No healthy server found at ${candidates.join(", ")}.`,
-  );
+  throw new Error(API_UNAVAILABLE_MESSAGE);
 }
 
 export async function resolveApiBaseUrl(): Promise<string> {

@@ -5,6 +5,10 @@ import { redisClient } from './config/redis.js';
 export function setupWebSocket(server: http.Server){
     const wss =  new WebSocketServer({server});
 
+    wss.on('error', (error) => {
+        console.error('[WS] Gateway error:', error);
+    });
+
     wss.on('connection' , (ws:WebSocket) => {
         console.log('WS Client connected to the liver ticker feed');
 
@@ -17,22 +21,18 @@ export function setupWebSocket(server: http.Server){
         });
     });
 
-    //subscribe to redis to broaddcast trades to all connected clients
     const subscriber = redisClient.duplicate();
-    subscriber.subscribe ('trade-updates' , (err) => {
-        if(err) console.error('WS Failed to subscribe to Redis channel:' , err);
+    void subscriber.subscribe('trade-updates', 'orderbook-updates');
+    subscriber.on('error', (error) => {
+        console.error('WS Redis subscription error:', error);
     });
 
-
-    subscriber.on('message',(channel, message) => {
-        if(channel === 'trade-updates') {
-            //broadcasting live trade to every active user on frontend 
-            wss.clients.forEach((client) => {
-                if(client.readyState === WebSocket.OPEN) {
-                    client.send(message);
-                }
-            });
-        }
+    subscriber.on('message', (_channel, message) => {
+        wss.clients.forEach((client) => {
+            if(client.readyState === WebSocket.OPEN) {
+                client.send(message);
+            }
+        });
     });
 
     console.log('WebSocket Gateway is active.');
