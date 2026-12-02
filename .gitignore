@@ -3,6 +3,7 @@ node_modules/
 
 # Environment variables
 .env
+CEX\cex-monolith-v1\.env
 .env.*
 !.env.example
 frontend/.env.local
