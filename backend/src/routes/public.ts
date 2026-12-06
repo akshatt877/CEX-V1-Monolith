@@ -1,138 +1,120 @@
 import { Router, type Request, type Response } from 'express';
 import { dbPool } from '../config/db.js';
-import { engine } from '../engine/orderbook.js';
+import { redisClient } from '../config/redis.js';
 
 const router = Router();
 
-// GET: Public Orderbook Depth
-router.get('/orderbook/:symbol', async (req: Request, res: Response) => {
-    const { symbol } = req.params;
-
-    if (!symbol) {
-        res.status(400).json({
-            error: "Missing Symbol field is required",
-        });
-        return;
-    }
-
-    const client = await dbPool.connect();
-    try {
-        const stockRes = await client.query('SELECT id FROM stocks WHERE symbol = $1', [String(symbol).toUpperCase()]);
-        const stockId = stockRes.rows[0]?.id;
-
-        let rawBids: any[] = [];
-        let rawAsks: any[] = [];
-
-        if (stockId) {
-            const ordersRes = await client.query(`
-                SELECT side, price, qty, filled_qty
-                FROM orders
-                WHERE stock_id = $1 AND status IN ('PENDING', 'PARTIALLY_FILLED')
-            `, [stockId]);
-
-            for (const order of ordersRes.rows) {
-                const item = {
-                    price: Number(order.price),
-                    qty: Number(order.qty),
-                    filled: Number(order.filled_qty)
-                };
-                if (order.side === 'BUY') rawBids.push(item);
-                else rawAsks.push(item);
-            }
-        }
-
-        // Helper function to group orders by price and sum of the remaining quantities
-        const aggregateOrders = (orders: any[]) => {
-            const depthMap: Record<number, number> = {};
-
-            for (const order of orders) {
-                const remainingQty = order.qty - order.filled;
-                if (remainingQty > 0) {
-                    if (depthMap[order.price] === undefined) {
-                        depthMap[order.price] = 0;
-                    }
-                    depthMap[order.price]! += remainingQty;
-                }
-            }
-
-            // Converting the map back into an array of objects
-            return Object.entries(depthMap).map(([price, totalQty]) => ({
-                price: parseFloat(price),
-                totalQty: totalQty,
-            }));
-        };
-
-        // Bids sorted highest price first
-        const aggregateBids = aggregateOrders(rawBids).sort((a, b) => b.price - a.price);
-        // Asks sorted lowest price first
-        const aggregateAsks = aggregateOrders(rawAsks).sort((a, b) => a.price - b.price);
-
-        return res.status(200).json({
-            symbol,
-            bids: aggregateBids,
-            asks: aggregateAsks
-        });
-    } catch (error) {
-        console.error("Error fetching orderbook depth:", error);
-        return res.status(500).json({ error: "Failed to fetch orderbook depth" });
-    } finally {
-        client.release();
-    }
+router.get('/markets', async (_req: Request, res: Response) => {
+  try {
+    const marketsResult = await dbPool.query(
+      `SELECT
+         m.id AS "marketId",
+         m.symbol,
+         base.symbol AS "baseAsset",
+         quote.symbol AS "quoteAsset",
+         m.price_precision AS "pricePrecision",
+         m.qty_precision AS "qtyPrecision",
+         latest.price AS "lastPrice",
+         latest.executed_at AS "lastTradeAt"
+       FROM markets m
+       JOIN stocks base ON base.id = m.base_asset_id
+       JOIN stocks quote ON quote.id = m.quote_asset_id
+       LEFT JOIN LATERAL (
+         SELECT price, executed_at
+         FROM trades
+         WHERE market_id = m.id
+         ORDER BY executed_at DESC
+         LIMIT 1
+       ) latest ON TRUE
+       WHERE m.status = 'ACTIVE'
+       ORDER BY m.symbol`,
+    );
+    res.status(200).json({ markets: marketsResult.rows });
+  } catch (error) {
+    console.error('Error fetching markets:', error);
+    res.status(500).json({ error: 'Server error fetching markets' });
+  }
 });
 
-// GET: Public Trade history
-router.get('/trades/:symbol', async (req: Request, res: Response) => {
-    const { symbol } = req.params;
+router.get('/orderbook/:marketId', async (req: Request, res: Response) => {
+  const marketId = Number(req.params.marketId);
+  if (!Number.isSafeInteger(marketId) || marketId <= 0) {
+    res.status(400).json({ error: 'A valid marketId is required' });
+    return;
+  }
 
-    if (!symbol) {
-        res.status(400).json({
-            error: "Missing Symbol field is required",
-        });
-        return;
+  try {
+    const marketResult = await dbPool.query(
+      `SELECT id, symbol
+       FROM markets
+       WHERE id = $1 AND status = 'ACTIVE'`,
+      [marketId],
+    );
+    const market = marketResult.rows[0];
+    if (!market) {
+      res.status(404).json({ error: 'Market not found' });
+      return;
     }
 
-    const client = await dbPool.connect();
-    try {
-        await client.query("BEGIN");
+    const snapshot = await redisClient.get(`orderbook:${marketId}`);
+    const book = snapshot
+      ? (JSON.parse(snapshot) as {
+          bids: Array<{ price: string; totalQty: string }>;
+          asks: Array<{ price: string; totalQty: string }>;
+        })
+      : { bids: [], asks: [] };
 
-        const tradeQuery = `SELECT price, quantity, executed_at
-        FROM trades
-        WHERE symbol = $1
-        ORDER BY executed_at DESC
-        LIMIT 50;
-        `;
-
-        const tradesResult = await client.query(tradeQuery, [String(symbol).toUpperCase()]);
-
-        return res.status(200).json({
-            success: true,
-            trades: tradesResult.rows
-        });
-    } catch (error) {
-        console.error("Error fetching trades:", error);
-        return res.status(500).json({
-            error: "Server error fetching trades"
-        });
-    } finally {
-        client.release();
-    }
+    res.status(200).json({
+      marketId,
+      symbol: market.symbol,
+      bids: book.bids,
+      asks: book.asks,
+    });
+  } catch (error) {
+    console.error('Error fetching order book:', error);
+    res.status(500).json({ error: 'Server error fetching order book' });
+  }
 });
 
-// GET: Public Users List
-router.get('/users', async (req: Request, res: Response) => {
-    const client = await dbPool.connect();
-    try {
-        const result = await client.query('SELECT id, username FROM users ORDER BY id ASC;');
-        return res.status(200).json({
-            success: true,
-            users: result.rows
-        });
-    } catch (error) {
-        console.error("Error fetching users:", error);
-        return res.status(500).json({ error: "Server error fetching users" });
-    } finally {
-        client.release();
+router.get('/trades/:marketId', async (req: Request, res: Response) => {
+  const marketId = Number(req.params.marketId);
+  if (!Number.isSafeInteger(marketId) || marketId <= 0) {
+    res.status(400).json({ error: 'A valid marketId is required' });
+    return;
+  }
+
+  try {
+    const marketResult = await dbPool.query(
+      `SELECT id, symbol
+       FROM markets
+       WHERE id = $1 AND status = 'ACTIVE'`,
+      [marketId],
+    );
+    const market = marketResult.rows[0];
+    if (!market) {
+      res.status(404).json({ error: 'Market not found' });
+      return;
     }
+
+    const tradesResult = await dbPool.query(
+      `SELECT price, quantity, executed_at
+       FROM trades
+       WHERE market_id = $1
+       ORDER BY executed_at DESC
+       LIMIT 50`,
+      [marketId],
+    );
+
+    res.status(200).json({
+      success: true,
+      marketId,
+      symbol: market.symbol,
+      trades: tradesResult.rows,
+    });
+  } catch (error) {
+    console.error('Error fetching trades:', error);
+    res.status(500).json({ error: 'Server error fetching trades' });
+  }
 });
 
 export default router;

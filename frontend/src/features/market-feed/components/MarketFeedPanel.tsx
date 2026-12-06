@@ -9,7 +9,7 @@ import { BINANCE_ENDPOINTS } from "../config/endpoints";
 import styles from "./market-feed.module.css";
 
 function SourceBadge() {
-  return <span className="market-source" title="Prices and order book shown are public reference data from Binance. They are not liquidity on this platform.">Market data: Binance (reference feed)</span>;
+  return <span className="market-source" title="Binance public data is external reference data, not VAULTLINE liquidity.">External Reference: Binance</span>;
 }
 
 export function MarketFeedPanel({ pair }: { pair: string }) {

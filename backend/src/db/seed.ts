@@ -1,90 +1,136 @@
 import dotenv from 'dotenv';
 import path from 'path';
 import { fileURLToPath } from 'url';
+import bcrypt from 'bcryptjs';
+import { dbPool } from '../config/db.js';
 
-//resolve directory paths for modern ES modules 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
-dotenv.config({path : path.resolve(__dirname, '../../../.env') });
-
-import {dbPool} from '../config/db.js';
+dotenv.config({ path: path.resolve(__dirname, '../../../.env') });
 
 async function seedDatabase() {
-    console.log("Initializing database seeding engine");
-    const client = await dbPool.connect();
+  if (process.env.NODE_ENV === 'production') {
+    throw new Error('Development seed data must not be added in production');
+  }
 
-    try {
-        await client.query("BEGIN");
+  const buyerPasswordHash = await bcrypt.hash('VaultlineBuyer123!', 12);
+  const sellerPasswordHash = await bcrypt.hash('VaultlineSeller123!', 12);
+  const client = await dbPool.connect();
 
-        //clear out  any old seed data and truncate in reverse order of foreign keys
-        console.log("Cleaing old table records...");
-        await client.query('TRUNCATE TABLE fills,orders,balances,stocks,users RESTART IDENTITY CASCADE;');
+  try {
+    await client.query('BEGIN');
 
-        //2. SEED MOCK STOCKS/ASSETS
-        console.log("Seeding system assets (Stocks)...");
-        const stockInsertQuery = `
-        INSERT INTO stocks (title,symbol)
-        VALUES ($1,$2)
-        RETURNING id,symbol;`;
+    await client.query(
+      `INSERT INTO stocks (title, symbol)
+       VALUES
+         ('Bitcoin', 'BTC'),
+         ('Ethereum', 'ETH'),
+         ('Tether', 'USDT'),
+         ('Solana', 'SOL'),
+         ('XRP', 'XRP'),
+         ('BNB', 'BNB')
+       ON CONFLICT (symbol) DO NOTHING`,
+    );
 
-        const btcStock = await client.query(stockInsertQuery, ['Bitcoin','BTC']);
-        const hdfcStock = await client.query(stockInsertQuery, ['HDFC Bank','HDFC']);
-        const axisStock = await client.query(stockInsertQuery, ['AXIS Bank','AXIS']);
+    const assetsResult = await client.query(
+      `SELECT id, symbol
+       FROM stocks
+       WHERE symbol IN ('BTC', 'ETH', 'USDT', 'SOL', 'XRP', 'BNB')`,
+    );
+    const assetIds = new Map<string, number>(
+      assetsResult.rows.map((row: { id: number; symbol: string }) => [
+        row.symbol,
+        row.id,
+      ]),
+    );
+    const btcId = assetIds.get('BTC');
+    const ethId = assetIds.get('ETH');
+    const usdtId = assetIds.get('USDT');
+    const solId = assetIds.get('SOL');
+    const xrpId = assetIds.get('XRP');
+    const bnbId = assetIds.get('BNB');
 
-        const btcId = btcStock.rows[0].id;
-        const hdfcId = hdfcStock.rows[0].id;
-        const axisId = axisStock.rows[0].id;
-
-        // Seed Quote Cash Asset (ID 8 as referenced in order.ts and db-worker.ts)
-        await client.query(`
-          INSERT INTO stocks (id, title, symbol)
-          VALUES (8, 'USD Cash', 'USD')
-          ON CONFLICT (id) DO UPDATE SET title = EXCLUDED.title, symbol = EXCLUDED.symbol;
-        `);
-        await client.query(`SELECT setval('stocks_id_seq', (SELECT GREATEST(MAX(id), 8) FROM stocks));`);
-        
-        //3. Seed Mock users(storing dummy hashes for now);
-        const userInsertQuery = `
-             INSERT INTO users (username,password_hash)
-             VALUES ($1,$2)
-             RETURNING id,username;
-        `;
-
-        const ramanUser = await client.query(userInsertQuery, ['Raman','raman_123']);
-        const akshatUser = await client.query(userInsertQuery,['Akshat','akshat_123']);
-
-        const ramanId = ramanUser.rows[0].id;
-        const akshatId = akshatUser.rows[0].id;
-
-        //4. Seed initial Balances (the ledger ledger allocations)
-        console.log("Allocation inital capital balances...");
-        const balanceInsertQuery = `
-        INSERT INTO balances (user_id,asset_id,total_amount,locked_amount)
-        VALUES ($1,$2,$3,$4);
-        `;
-
-        //allocation to raman (Crypto/Stocks + USD Cash) — large enough for market-maker ladders
-        await client.query(balanceInsertQuery,[ramanId,btcId,100.00000000,0.00000000]);
-        await client.query(balanceInsertQuery,[ramanId,hdfcId,50000.00000000,0.00000000]);
-        await client.query(balanceInsertQuery,[ramanId,8,10000000.00000000,0.00000000]);
-
-        //allocation to akshat (Crypto/Stocks + USD Cash) — large enough for market-maker ladders
-        await client.query(balanceInsertQuery,[akshatId,btcId,100.00000000, 0.0000000]);
-        await client.query(balanceInsertQuery,[akshatId,axisId,10000.00000000,0.00000000]);
-        await client.query(balanceInsertQuery,[akshatId,8,10000000.00000000,0.00000000]);
-
-        await client.query('COMMIT');
-        console.log("Seeding Successfull! Test environment populated");
-    }catch(error) {
-        await client.query('ROLLBACK');
-        console.error('Seeding transaction failed. DB rolled back to previous state:');
-        console.error(error);
-    }finally {
-        client.release();
-        await dbPool.end();
-        console.log("Connectio pool closed safely");
+    if (
+      btcId === undefined ||
+      ethId === undefined ||
+      usdtId === undefined ||
+      solId === undefined ||
+      xrpId === undefined ||
+      bnbId === undefined
+    ) {
+      throw new Error('Failed to resolve development assets for all spot markets');
     }
+
+    await client.query(
+      `INSERT INTO markets
+         (symbol, base_asset_id, quote_asset_id, price_precision, qty_precision, status)
+       VALUES
+         ('BTC/USDT', $1, $6, 2, 6, 'ACTIVE'),
+         ('ETH/USDT', $2, $6, 2, 5, 'ACTIVE'),
+         ('SOL/USDT', $3, $6, 2, 3, 'ACTIVE'),
+         ('XRP/USDT', $4, $6, 4, 1, 'ACTIVE'),
+         ('BNB/USDT', $5, $6, 2, 3, 'ACTIVE')
+       ON CONFLICT (symbol) DO UPDATE SET status = 'ACTIVE'`,
+      [btcId, ethId, solId, xrpId, bnbId, usdtId],
+    );
+
+    const userIds = new Map<string, number>();
+    const demoUsers: Array<[string, string]> = [
+      ['demo-buyer', buyerPasswordHash],
+      ['demo-seller', sellerPasswordHash],
+    ];
+    for (const [username, passwordHash] of demoUsers) {
+      const insertedUser = await client.query(
+        `INSERT INTO users (username, password_hash)
+         VALUES ($1, $2)
+         ON CONFLICT (username)
+         DO UPDATE SET password_hash = EXCLUDED.password_hash
+         RETURNING id`,
+        [username, passwordHash],
+      );
+      const userResult = insertedUser.rows[0];
+
+      if (!userResult) {
+        throw new Error(`Failed to resolve development user ${username}`);
+      }
+      userIds.set(username, userResult.id);
+    }
+
+    const buyerId = userIds.get('demo-buyer');
+    const sellerId = userIds.get('demo-seller');
+    if (buyerId === undefined || sellerId === undefined) {
+      throw new Error('Failed to resolve development users');
+    }
+
+    await client.query(
+      `INSERT INTO balances (user_id, asset_id, total_amount, locked_amount)
+       VALUES
+         ($1, $2, 100000, 0),
+         ($1, $3, 10, 0),
+         ($1, $4, 100, 0),
+         ($1, $6, 1000, 0),
+         ($1, $7, 10000, 0),
+         ($1, $8, 100, 0),
+         ($5, $2, 100000, 0),
+         ($5, $3, 10, 0),
+         ($5, $4, 100, 0),
+         ($5, $6, 1000, 0),
+         ($5, $7, 10000, 0),
+         ($5, $8, 100, 0)
+       ON CONFLICT (user_id, asset_id) DO NOTHING`,
+      [buyerId, usdtId, btcId, ethId, sellerId, solId, xrpId, bnbId],
+    );
+
+    await client.query('COMMIT');
+    console.log('Development assets, five spot markets, users, and balances are ready.');
+  } catch (error) {
+    await client.query('ROLLBACK');
+    console.error('Development seeding failed:', error);
+    process.exitCode = 1;
+  } finally {
+    client.release();
+    await dbPool.end();
+  }
 }
 
-seedDatabase();
-//BEGIN , COMMIT AND ROLLBACK ARE ACID PROPERTIES USED FOR CASES LIKE script successfully creates the assets and users, but crashes right when adding Raman's balance, you don't want a "half-seeded" databas thats why wrapping them into these acid helps to burst the bubble leaving the database clean as if nothing is happened.
+void seedDatabase();

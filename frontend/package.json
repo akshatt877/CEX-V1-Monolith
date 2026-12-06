@@ -3,10 +3,13 @@
   "version": "0.1.0",
   "private": true,
   "scripts": {
-    "dev": "next dev",
+    "dev": "npm run dev:stack",
+    "dev:web": "next dev -p 3001",
+    "dev:stack": "concurrently -k -n WEB,BACKEND -c blue,green \"npm run dev:web\" \"npm --prefix ../backend run dev:all\"",
     "build": "next build",
     "start": "next start",
-    "lint": "next lint"
+    "lint": "next lint",
+    "test:e2e": "playwright test"
   },
   "dependencies": {
     "@hookform/resolvers": "^6.0.2",
@@ -20,9 +23,11 @@
     "zustand": "^5.0.16"
   },
   "devDependencies": {
+    "@playwright/test": "^1.65.1",
     "@types/node": "^22.10.0",
     "@types/react": "^19.0.0",
     "@types/react-dom": "^19.0.0",
+    "concurrently": "^10.0.7",
     "typescript": "^5.7.0"
   }
 }

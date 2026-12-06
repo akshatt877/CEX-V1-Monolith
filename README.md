@@ -1,173 +1,187 @@
 # Vaultline CEX
 
-Vaultline is a work-in-progress central exchange monolith with a Next.js trading terminal and an Express, PostgreSQL, Redis, and WebSocket backend.
+Vaultline is a college/resume spot-exchange demo built with a Next.js terminal, an Express API, PostgreSQL, Redis Streams, a matching worker, and WebSockets.
 
-## Architecture
+## Current scope
 
-```text
-Next.js Frontend
-      |
-      | REST / WebSocket
-      v
-Express API Gateway ---- Redis Streams ---- Matching Worker
-      |                        |
-      |                        v
-      |                   Trade Worker
-      |                        |
-      +------ PostgreSQL <------+
-```
-
-- The frontend provides the terminal interface and live market-feed components.
-- Express exposes balance, order, public market, and help APIs.
-- PostgreSQL stores users, assets, balances, resting orders, fills, and trade history.
-- Redis carries order and trade work through streams and broadcasts executed trades.
-- An in-memory orderbook engine performs limit and market matching.
-- A WebSocket server forwards live trade updates to connected frontend clients.
-
-## Implemented
-
-### Trading engine
-
-- Limit and market buy/sell order types.
-- In-memory bid and ask queues with price-based priority.
-- Limit order matching when the best bid meets or exceeds the best ask.
-- Market orders consume opposite-side liquidity until quantity is filled or the book is empty.
-- Partial fill calculations and remaining quantity handling.
-- Order cancellation through the engine.
-- Orderbook hydration from open PostgreSQL orders on worker startup.
-- Redis stream workers for order matching and database settlement.
-
-### Ledger and database
-
-- PostgreSQL connection pooling with SSL configuration.
-- Schema for users, stocks, balances, orders, fills, and trade records.
-- Balance locking for limit orders.
-- Database migration and seed scripts.
-- Balance, order, fill, and trade settlement updates.
-- Database constraints for positive quantities and locked-balance limits.
-- Seller and buyer balance settlement after matched trades.
-
-### APIs and real-time feeds
-
-- `GET /health` for server health.
-- `GET /api/balances/:userId` for user balances.
-- `POST /api/orders` for order placement.
-- `GET /api/public/orderbook/:symbol` for public orderbook depth.
-- `GET /api/public/trades/:symbol` for recent trade history.
-- `GET /api/help/:slug` for P2P, futures, and Earn help articles.
-- `GET /debug/engine` for development-time engine inspection.
-- WebSocket live trade broadcasting through Redis.
-
-### Frontend terminal
-
-- Next.js 15 trading-terminal layout.
-- BTC/USDT market feed panel.
-- Live ticker, orderbook, spread, and recent-trade components.
-- Market-feed hooks for ticker, orderbook, recent trades, and connection status.
-- Aggregation and price-level orderbook buffering.
-- WebSocket and REST market data integration.
-- Responsive terminal components and precision controls.
-
-## In progress
-
-- End-to-end worker-based trade persistence and settlement.
-- Public orderbook API correctness across symbols.
-- Redis stream processing reliability and restart recovery.
-- Cancel-order API and database synchronization.
-- Reconciliation of in-memory state with PostgreSQL state.
-- Authentication and account isolation.
-
-## Planned
-
-- JWT or session-based authentication.
-- Cancel and amend order APIs.
-- Open-orders and complete trade-history endpoints.
-- Dedicated WebSocket subscriptions by trading pair.
-- Real futures, P2P escrow, and Earn services.
-- Idempotency keys and stronger API validation.
-- Automated unit and integration test suites.
-- Docker Compose setup for PostgreSQL and Redis.
-- Production deployment configuration.
+- Spot **limit and market** orders, balances, markets, order history, and recent executions are loaded from the backend/database. Market buys take a quote-currency spend budget; market sells take a base-asset quantity.
+- The live 1-minute Binance reference chart supports BTC, ETH, SOL, XRP, and BNB; all five corresponding USDT spot markets are seeded for demo trading, with VAULTLINE executions overlaid on external reference prices.
+- The engine maintains separate books for each database market.
+- The order book shows only open or partially filled VAULTLINE orders. It is empty when there is no resting liquidity; completed executions appear in recent internal trades.
+- Binance is shown only as **External Reference** data, not VAULTLINE liquidity.
+- Futures, P2P, and Earn remain demo UI only; they do not process orders, payments, subscriptions, or settlement.
+- This is not production-ready and must not be used to hold real funds.
 
 ## Local setup
 
-### Backend
+### Configure the backend
+
+Copy the root `.env.example` to `.env`. Set:
+
+- `DATABASE_URL` to the Neon PostgreSQL connection string.
+- `REDIS_URL` to a reachable Redis instance.
+- `JWT_SECRET` to a random secret of at least 32 characters.
+- `FRONTEND_ORIGINS` to the frontend origin, normally `http://localhost:3001`.
+- `DB_SSL_REJECT_UNAUTHORIZED=true` to validate the PostgreSQL server certificate.
+- `PORT` is the preferred API/WebSocket port (default `3000`); if occupied, the backend tries ports `3000-3010`.
+
+Keep `.env` out of Git and do not put credentials in frontend `NEXT_PUBLIC_` variables.
+
+From `backend`:
 
 ```bash
-cd backend
 npm install
+npm run db:migrate
+npm run db:seed
 npm run dev:all
 ```
 
-The backend scripts start the API gateway, matching worker, and database worker together. PostgreSQL and Redis must be reachable through environment variables.
+The schema script uses `CREATE TABLE IF NOT EXISTS` and does not drop existing tables. The seed command is development-only, inserts missing data without truncating, and refuses to run when `NODE_ENV=production`.
 
-### Frontend
+The development seed creates `BTC/USDT`, `ETH/USDT`, `SOL/USDT`, `XRP/USDT`, and `BNB/USDT`, with:
+
+- `demo-buyer` / `VaultlineBuyer123!`
+- `demo-seller` / `VaultlineSeller123!`
+
+These are public development credentials and must never be used in production.
+
+### Configure the frontend
+
+Copy `frontend/.env.example` to `frontend/.env.local` if the default local address does not fit your setup. The frontend checks the configured API origin and, for local hosts, probes ports `3000-3010` for a healthy API. Its WebSocket connection follows the discovered API port. From `frontend`:
 
 ```bash
-cd frontend
 npm install
 npm run dev
 ```
 
-Open `http://localhost:3000` for the Next.js app unless the port is overridden.
-The backend defaults to port `3001` so it does not conflict with Next.js.
+This starts the frontend at `http://localhost:3001` and the API, matching worker, and database worker together. The API prefers port `3000` and falls back through `3010`; the frontend discovers the healthy local port.
 
-## Environment variables
+From the repository root in PowerShell, the same startup command is:
 
-Copy `.env.example` to `.env` for the backend and `frontend/.env.example` to
-`frontend/.env.local` for the frontend. Keep credentials in local environment
-files and do not commit them. The backend listens on port `3001` by default;
-the frontend's `NEXT_PUBLIC_API_BASE_URL` should point to that port.
-
-Backend variables used by the current implementation:
-
-- `DATABASE_URL`
-- `REDIS_URL`
-- `PORT`
-
-Frontend variables should be declared through Next.js environment conventions and kept out of Git unless they are explicitly safe public examples.
-
-## Data scripts
-
-From the backend directory:
-
-```bash
-npx tsx src/db/migrate.ts
-npx tsx src/db/seed.ts
+```powershell
+npm --prefix .\frontend run dev
 ```
 
-The migration script applies [backend/src/db/init.sql](backend/src/db/init.sql). The seed script resets and creates the development dataset.
+For a first-time setup, install both packages and prepare the database before starting:
 
-## API examples
+```powershell
+npm --prefix .\backend install
+npm --prefix .\frontend install
+npm --prefix .\backend run db:migrate
+npm --prefix .\backend run db:seed
+npm --prefix .\frontend run dev
+```
 
-Place a limit order:
+The repository does not include Dockerfiles or a Compose file. PostgreSQL and Redis must be reachable at the `DATABASE_URL` and `REDIS_URL` in the root `.env`; Docker is not part of the current startup command.
+
+## Cloud deployment
+
+The frontend can be deployed to Vercel, with the API and its workers on Railway and PostgreSQL on Neon. Create a Neon project and use its pooled connection string for `DATABASE_URL`. Run the migration once against the new database; do not run the development seed in production.
+
+### Vercel frontend
+
+Import the repository as a Next.js project and set the project root directory to `frontend`. Configure this environment variable for Production (and Preview only if Preview deployments are allowed to call the API):
+
+```text
+NEXT_PUBLIC_API_BASE_URL=https://<railway-api-domain>
+```
+
+`NEXT_PUBLIC_WS_URL=wss://<railway-api-domain>` is optional; when omitted, the frontend derives the WebSocket URL from `NEXT_PUBLIC_API_BASE_URL`. These public values are embedded into the frontend build, so redeploy after changing them. Do not put database URLs or signing secrets in Vercel or in `NEXT_PUBLIC_` variables.
+
+### Railway backend and Redis
+
+Create a Railway Redis service and a backend service from this repository with root directory `backend`. Set these variables on the backend service:
+
+```text
+DATABASE_URL=<Neon pooled connection string>
+REDIS_URL=${{Redis.REDIS_URL}}
+JWT_SECRET=<generate a unique random secret of at least 32 characters>
+FRONTEND_ORIGINS=https://<frontend-domain>
+DB_SSL_REJECT_UNAUTHORIZED=true
+NODE_ENV=production
+```
+
+Replace `Redis` in the variable reference if the Railway Redis service has a different name. Railway provides `PORT`; do not set a fixed port. Configure the API health check to use `/health`. Set `FRONTEND_ORIGINS` to the exact production frontend origin, without a trailing slash; comma-separate additional trusted origins.
+
+Generate `JWT_SECRET` locally and paste it directly into Railway's variable editor, never into Git or chat:
+
+```bash
+node -e "console.log(require('crypto').randomBytes(48).toString('base64url'))"
+```
+
+The backend currently defines development/watch commands (`tsx watch`) but no production build/start scripts. Do not use `npm run dev:all` as a production start command. Before deploying, add production build/start commands for the API, matching engine worker, and database worker, and ensure the schema SQL is included in the deployed build. Run the migration once before serving traffic; the current migration script uses `tsx`, a development dependency, so the migration environment must include it or use a compiled migration runner. The seed script intentionally refuses to run when `NODE_ENV=production`; create production accounts through registration.
+
+For browser authentication, use frontend and API custom domains under the same parent domain (for example `app.example.com` and `api.example.com`). The session cookie uses `SameSite=Lax`; Vercel and Railway default domains are cross-site and may prevent the browser from sending the cookie on API requests.
+
+See the [Vercel Next.js deployment guide](https://vercel.com/docs/frameworks/full-stack/nextjs), [Railway monorepo guide](https://docs.railway.com/deployments/monorepo), and [Neon connection pooling guide](https://neon.com/docs/connect/connection-pooling).
+
+## Verification
+
+From `backend`:
+
+```bash
+npm test
+npx tsc --noEmit
+```
+
+The backend tests cover market isolation, partial matching, market-order matching and reservations, cancellation unlock amounts, and duplicate-trade/idempotent market settlement. They do not connect to Neon or Redis.
+
+## API overview
+
+- `POST /api/auth/register` and `POST /api/auth/login` create an httpOnly JWT session.
+- `GET /api/public/markets` lists active database markets and their latest internal trade price.
+- `GET /api/public/orderbook/:marketId` and `GET /api/public/trades/:marketId` return market-specific data.
+- `GET /api/balances`, `POST /api/orders`, `GET /api/orders/open`, `GET /api/orders/history`, and `DELETE /api/orders/:id` require authentication.
+- `GET /health` reports API health.
+
+Place a limit order using decimal strings:
 
 ```http
 POST /api/orders
 Content-Type: application/json
 
 {
-  "userId": 1,
-  "symbol": "BTC",
-  "price": 65000,
-  "qty": 0.01,
+  "marketId": 1,
+  "price": "65000",
+  "qty": "0.01",
   "side": "BUY",
   "type": "LIMIT"
 }
 ```
 
-Fetch public order depth:
+Market buys reserve and spend up to `quoteAmount` in the quote asset:
 
-```http
-GET /api/public/orderbook/BTC
+```json
+{
+  "marketId": 1,
+  "quoteAmount": "100",
+  "side": "BUY",
+  "type": "MARKET"
+}
 ```
 
-Fetch recent trades:
+Market sells reserve the requested base-asset `qty`:
 
-```http
-GET /api/public/trades/BTC
+```json
+{
+  "marketId": 1,
+  "qty": "0.001",
+  "side": "SELL",
+  "type": "MARKET"
+}
 ```
 
-## Repository status
+Both market order types execute immediately against the best VAULTLINE prices available. Any unfilled remainder is canceled and its reserved funds are released; no market order is left resting in the book.
 
-This repository is a technical prototype and is not production-ready. P2P, futures, and Earn pages or articles describe target workflows and should not be treated as operational financial services without their backend integrations.
+The `marketId` is obtained from `GET /api/public/markets`; the account ID is taken from the authenticated session, not the request body.
+
+## Database scripts
+
+From `backend`:
+
+```bash
+npm run db:migrate
+npm run db:seed
+```
+
+The schema is defined in [backend/src/db/init.sql](backend/src/db/init.sql).

@@ -28,7 +28,7 @@ data. **Resume live feed** starts a fresh connection and snapshot sync.
 ## Compliance
 
 The UI must always label this data as:
-**Market data: Binance (reference feed)**.
+**External Reference: Binance**.
 
 Binance prices and depth are public reference data and are not liquidity on
 VAULTLINE. Before connecting real users, replace this feed with the exchange's
@@ -37,7 +37,7 @@ replacement is complete.
 
 ## How to remove this feature
 
-1. Remove the single `MarketFeedPanel` import/render from `app/page.tsx`.
+1. Remove the conditional `MarketFeedPanel` import/render from `components/TerminalShell.tsx`.
 2. Delete this `src/features/market-feed/` folder.
 3. Remove the market-feed variables from `.env.example`.
 
