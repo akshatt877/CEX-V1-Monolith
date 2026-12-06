@@ -145,3 +145,20 @@ npm run db:seed
 ```
 
 The schema is defined in [backend/src/db/init.sql](backend/src/db/init.sql).
+
+## Railway deployment
+
+Create separate Railway services for the API, matching engine, and database worker, each with the service root
+directory set to `backend`. Use this build command for each service:
+
+```bash
+npm ci --include=dev && npm run build
+```
+
+Set the start command to `npm run start:api`, `npm run start:engine`, or `npm run start:db` for the
+corresponding service. Configure `DATABASE_URL` and `REDIS_URL` on each service; the API also needs
+`JWT_SECRET` and `FRONTEND_ORIGINS`. Railway provides the API's `PORT`; configure its health check to use
+`/health`.
+
+Run `npm run db:migrate:prod` once against the production database before starting the services. Do not run
+`npm run db:seed` in production, and do not use `npm run dev:all` as a production start command.
