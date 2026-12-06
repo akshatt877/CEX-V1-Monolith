@@ -58,8 +58,10 @@ This starts the frontend at `http://localhost:3001` and the API, matching worker
 From the repository root in PowerShell, the same startup command is:
 
 ```powershell
-npm --prefix .\frontend run dev
+npm start
 ```
+
+This starts the frontend at `http://localhost:3001` along with the API, matching worker, and database worker.
 
 For a first-time setup, install both packages and prepare the database before starting:
 
@@ -68,7 +70,7 @@ npm --prefix .\backend install
 npm --prefix .\frontend install
 npm --prefix .\backend run db:migrate
 npm --prefix .\backend run db:seed
-npm --prefix .\frontend run dev
+npm start
 ```
 
 The repository does not include Dockerfiles or a Compose file. PostgreSQL and Redis must be reachable at the `DATABASE_URL` and `REDIS_URL` in the root `.env`; Docker is not part of the current startup command.
