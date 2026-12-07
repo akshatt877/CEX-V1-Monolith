@@ -3,9 +3,11 @@ import {redisClient} from '../config/redis.js';
 import {engine, type Order} from '../engine/orderbook.js';
 import {dbPool} from '../config/db.js';
 
+let shuttingDown = false;
+
 async function syncEngineCache(){
     console.log("WORKER Pre-Loading engine memory from db...");
-    while (true) {
+    while (!shuttingDown) {
         let client;
         try {
             client = await dbPool.connect();
@@ -58,7 +60,7 @@ async function processOrderStream()  {
 
     let lastId = '$';
 
-    while(true) {
+    while(!shuttingDown) {
         try {
             const stream = await redisClient.xread('BLOCK', 0, 'STREAMS', 'orders:queue', lastId);
 
@@ -208,6 +210,7 @@ async function processOrderStream()  {
                 }
             }
         }catch (error) {
+            if (shuttingDown) break;
             console.error("[WORKER] Redis Stream processing error:", error);
             await new Promise(res => setTimeout(res,1000));
         }
@@ -217,42 +220,69 @@ async function processOrderStream()  {
 //this will be used to restore the order array when page refreshes
 async function hydratedOrderbookOnBoot() {
     console.log("Worker Booting up.... Hydrating starts from PostgreSQL");
-    const client = await dbPool.connect();
+    const maxAttempts = 5;
 
-    try {
-        //fetch only open orders, sorted by type to maintain price-time priority
-        const result = await client.query(`
-            SELECT o.id, o.user_id, o.market_id, o.price, o.qty,
-                   o.filled_qty, o.side, o.type
-            FROM orders o
-            JOIN markets m ON m.id = o.market_id AND m.status = 'ACTIVE'
-            WHERE o.status IN ('PENDING','PARTIALLY_FILLED')
-              AND o.type = 'LIMIT'
-            ORDER BY o.created_at ASC
-        `);
+    for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
+        if (shuttingDown) return;
+        let client;
+        try {
+            client = await dbPool.connect();
+            //fetch only open orders, sorted by type to maintain price-time priority
+            const result = await client.query(`
+                SELECT o.id, o.user_id, o.market_id, o.price, o.qty,
+                       o.filled_qty, o.side, o.type
+                FROM orders o
+                JOIN markets m ON m.id = o.market_id AND m.status = 'ACTIVE'
+                WHERE o.status IN ('PENDING','PARTIALLY_FILLED')
+                  AND o.type = 'LIMIT'
+                ORDER BY o.created_at ASC
+            `);
 
-        //injecting them quietly  into the meomry arrays 
-        for(const row of result.rows){
-            engine.restoreRestingOrder(row);
+            //injecting them quietly into the meomry arrays
+            for(const row of result.rows){
+                engine.restoreRestingOrder(row);
+            }
+
+            const markets = await client.query(
+                `SELECT id, symbol
+                 FROM markets
+                 WHERE status = 'ACTIVE'`
+            );
+            for (const market of markets.rows) {
+                await storeAndPublishOrderBook(String(market.id), market.symbol);
+            }
+
+            console.log(`WORKER Hydration complete. Restored ${result.rows.length} resting orders to memory.`);
+            return;
+        }catch(error){
+            if (attempt === maxAttempts) {
+                console.error("FATAL-> failed to hydrate orderbook",error);
+                process.exit(1);
+            }
+            console.warn(`[WORKER] Hydration attempt ${attempt}/${maxAttempts} failed; retrying...`, error);
+            await new Promise(res => setTimeout(res, 2000));
+        }finally{
+            client?.release();
         }
-
-        const markets = await client.query(
-            `SELECT id, symbol
-             FROM markets
-             WHERE status = 'ACTIVE'`
-        );
-        for (const market of markets.rows) {
-            await storeAndPublishOrderBook(String(market.id), market.symbol);
-        }
-
-        console.log(`WORKER Hydration complete. Restored ${result.rows.length} resting orders to memory.`);
-    }catch(error){
-        console.error("FATAL-> failed to hydrate orderbook",error);
-        process.exit(1);
-    }finally{
-        client.release();
     }
 }
+
+async function shutdownWorker(signal: NodeJS.Signals): Promise<void> {
+    if (shuttingDown) return;
+    shuttingDown = true;
+    console.log(`[WORKER] Received ${signal}, shutting down gracefully...`);
+    try {
+        redisClient.disconnect();
+        await dbPool.end();
+    } catch (error) {
+        console.error('[WORKER] Shutdown error:', error);
+    }
+    process.exit(0);
+}
+
+process.on('SIGTERM', () => void shutdownWorker('SIGTERM'));
+process.on('SIGINT', () => void shutdownWorker('SIGINT'));
+
 //Start the process
  async function startWorker() {
         await syncEngineCache();
@@ -260,4 +290,4 @@ async function hydratedOrderbookOnBoot() {
         await processOrderStream();
     }
 
-    startWorker();
+    void startWorker();

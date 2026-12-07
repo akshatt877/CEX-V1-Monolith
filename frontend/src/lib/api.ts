@@ -1,5 +1,9 @@
-const configuredApiBaseUrl =
-  process.env.NEXT_PUBLIC_API_BASE_URL ?? "http://localhost:3000";
+const rawConfiguredApiBaseUrl = (
+  process.env.NEXT_PUBLIC_API_BASE_URL ?? "http://localhost:3000"
+).trim();
+const configuredApiBaseUrl = /^https?:\/\//i.test(rawConfiguredApiBaseUrl)
+  ? rawConfiguredApiBaseUrl
+  : `https://${rawConfiguredApiBaseUrl}`;
 const API_UNAVAILABLE_MESSAGE =
   "Database is currently unavailable. Please try again later.";
 const localApiPorts = Array.from({ length: 11 }, (_, index) => 3000 + index);
@@ -127,7 +131,18 @@ export async function apiRequest<T>(
     invalidateApiBaseUrl();
     response = await request(await resolveApiBaseUrl());
   }
-  const payload = (await response.json()) as T & { error?: string };
+  const rawBody = await response.text();
+  let payload = {} as T & { error?: string };
+  if (rawBody) {
+    try {
+      payload = JSON.parse(rawBody) as T & { error?: string };
+    } catch {
+      if (!response.ok) {
+        throw new Error(`Request failed (${response.status})`);
+      }
+      throw new Error("Invalid response from VAULTLINE API.");
+    }
+  }
 
   if (!response.ok) {
     throw new Error(payload.error ?? `Request failed (${response.status})`);
