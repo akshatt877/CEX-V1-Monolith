@@ -20,11 +20,17 @@ if(!connectionString){
     process.exit(1);
 }
 
+const useSsl = !connectionString.includes('sslmode=disable');
+
 export const dbPool = new Pool({
-    connectionString: process.env.DATABASE_URL,
-    ssl:{
-        rejectUnauthorized: process.env.DB_SSL_REJECT_UNAUTHORIZED === 'true',
-    },
+    connectionString,
+    ...(useSsl
+        ? {
+            ssl: {
+                rejectUnauthorized: process.env.DB_SSL_REJECT_UNAUTHORIZED !== 'false',
+            },
+        }
+        : {}),
     max:10,
     idleTimeoutMillis:30000,
     connectionTimeoutMillis: 30000,

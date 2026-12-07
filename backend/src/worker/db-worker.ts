@@ -24,11 +24,13 @@ type MarketOrderResultPayload = {
   marketId: string;
 };
 
+let shuttingDown = false;
+
 async function processTradeStream() {
   console.log("DB_WORKER Listening for matched trades on 'trades:queue'...");
   let lastId = '$';
 
-  while (true) {
+  while (!shuttingDown) {
     try {
       const stream = await redisClient.xread(
         'BLOCK',
@@ -69,6 +71,7 @@ async function processTradeStream() {
         lastId = message[0];
       }
     } catch (error) {
+      if (shuttingDown) break;
       console.error('DB-WORKER stream processing failed:', error);
       await new Promise((resolve) => setTimeout(resolve, 1000));
     }
@@ -447,6 +450,21 @@ export async function persistCancellation(cancel: CancelPayload): Promise<void> 
   }
 }
 
+async function shutdownDbWorker(signal: NodeJS.Signals): Promise<void> {
+  if (shuttingDown) return;
+  shuttingDown = true;
+  console.log(`[DB_WORKER] Received ${signal}, shutting down gracefully...`);
+  try {
+    redisClient.disconnect();
+    await dbPool.end();
+  } catch (error) {
+    console.error('[DB_WORKER] Shutdown error:', error);
+  }
+  process.exit(0);
+}
+
 if (process.env.NODE_ENV !== 'test') {
+  process.on('SIGTERM', () => void shutdownDbWorker('SIGTERM'));
+  process.on('SIGINT', () => void shutdownDbWorker('SIGINT'));
   void processTradeStream();
 }

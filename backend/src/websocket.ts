@@ -2,7 +2,7 @@ import { WebSocketServer, WebSocket } from 'ws';
 import http from 'http';
 import { redisClient } from './config/redis.js';
 
-export function setupWebSocket(server: http.Server){
+export function setupWebSocket(server: http.Server): () => Promise<void> {
     const wss =  new WebSocketServer({server});
 
     wss.on('error', (error) => {
@@ -22,9 +22,11 @@ export function setupWebSocket(server: http.Server){
     });
 
     const subscriber = redisClient.duplicate();
-    void subscriber.subscribe('trade-updates', 'orderbook-updates');
     subscriber.on('error', (error) => {
         console.error('WS Redis subscription error:', error);
+    });
+    void subscriber.subscribe('trade-updates', 'orderbook-updates').catch((error) => {
+        console.error('WS Failed to subscribe to Redis channels:', error);
     });
 
     subscriber.on('message', (_channel, message) => {
@@ -36,4 +38,18 @@ export function setupWebSocket(server: http.Server){
     });
 
     console.log('WebSocket Gateway is active.');
+
+    return async () => {
+        for (const client of wss.clients) {
+            client.terminate();
+        }
+        await new Promise<void>((resolve) => {
+            wss.close(() => resolve());
+        });
+        try {
+            await subscriber.quit();
+        } catch {
+            subscriber.disconnect();
+        }
+    };
 }

@@ -15,27 +15,45 @@ export function assertAuthConfigured(): void {
   getJwtSecret();
 }
 
+type SameSitePolicy = 'lax' | 'strict' | 'none';
+
+function getAuthCookieOptions() {
+  const isProduction = process.env.NODE_ENV === 'production';
+  const configuredSameSite = process.env.COOKIE_SAME_SITE?.toLowerCase();
+  const sameSite: SameSitePolicy =
+    configuredSameSite === 'lax' ||
+    configuredSameSite === 'strict' ||
+    configuredSameSite === 'none'
+      ? configuredSameSite
+      : isProduction
+        ? 'none'
+        : 'lax';
+  const secure =
+    process.env.COOKIE_SECURE !== undefined
+      ? process.env.COOKIE_SECURE === 'true'
+      : isProduction || sameSite === 'none';
+
+  return {
+    httpOnly: true,
+    secure,
+    sameSite,
+    path: '/',
+  };
+}
+
 export function setAuthCookie(res: Response, userId: string): void {
   const token = jwt.sign({}, getJwtSecret(), {
     subject: userId,
     expiresIn: '1d',
   });
   res.cookie(COOKIE_NAME, token, {
-    httpOnly: true,
-    secure: process.env.NODE_ENV === 'production',
-    sameSite: 'lax',
+    ...getAuthCookieOptions(),
     maxAge: 24 * 60 * 60 * 1000,
-    path: '/',
   });
 }
 
 export function clearAuthCookie(res: Response): void {
-  res.clearCookie(COOKIE_NAME, {
-    httpOnly: true,
-    secure: process.env.NODE_ENV === 'production',
-    sameSite: 'lax',
-    path: '/',
-  });
+  res.clearCookie(COOKIE_NAME, getAuthCookieOptions());
 }
 
 export function getAuthenticatedUserId(res: Response): string {
