@@ -1,8 +1,12 @@
 
+import { setDefaultResultOrder } from 'node:dns';
 import dotenv from 'dotenv';
 import path from 'path';
 import { fileURLToPath } from 'url';
 import pg from 'pg';
+import { shouldUseDatabaseSsl } from './database-ssl.js';
+
+setDefaultResultOrder('verbatim');
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -14,18 +18,16 @@ dotenv.config({
 
 const { Pool } = pg;
 
-const isProduction = process.env.NODE_ENV === 'production';
 const connectionString = process.env.DATABASE_URL?.trim();
 
 if (!connectionString) {
     throw new Error(
-        '[DATABASE] DATABASE_URL environment variable is missing.'
+        '[DATABASE] DATABASE_URL is missing. Reference the Postgres plugin on every Railway service (CEX-API, CEX-Engine, and CEX-DB-Worker).',
     );
 }
 
-// Production database connections should use SSL.
-// Keep certificate verification enabled by default.
-const useSsl = !connectionString.includes('sslmode=disable');
+// Railway private hosts do not speak TLS. Public URLs and sslmode=require do.
+const useSsl = shouldUseDatabaseSsl(connectionString);
 
 const poolMax = Number(process.env.DB_POOL_MAX || 5);
 

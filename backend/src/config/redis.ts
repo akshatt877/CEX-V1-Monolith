@@ -1,8 +1,11 @@
 
+import { setDefaultResultOrder } from 'node:dns';
 import { Redis } from 'ioredis';
 import dotenv from 'dotenv';
 import path from 'path';
 import { fileURLToPath } from 'url';
+
+setDefaultResultOrder('verbatim');
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -17,7 +20,7 @@ const configuredRedisUrl = process.env.REDIS_URL?.trim();
 
 if (!configuredRedisUrl && isProduction) {
     throw new Error(
-        '[REDIS] REDIS_URL environment variable is missing in production.'
+        '[REDIS] REDIS_URL is missing in production. Reference the Redis plugin on every Railway service (CEX-API, CEX-Engine, and CEX-DB-Worker).',
     );
 }
 
@@ -36,6 +39,9 @@ export const redisClient = new Redis(redisUrl, {
     // Connection reliability.
     connectTimeout: 10000,
     keepAlive: 10000,
+
+    // Railway private DNS is IPv6. family 0 allows both address families.
+    family: 0,
 
     // Retry failed requests while Redis reconnects.
     maxRetriesPerRequest: null,

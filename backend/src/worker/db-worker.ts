@@ -3,6 +3,7 @@ import Big from 'big.js';
 import type { PoolClient } from 'pg';
 import { redisClient } from '../config/redis.js';
 import { dbPool } from '../config/db.js';
+import { startHealthServer, stopHealthServer } from '../health.js';
 
 type TradePayload = {
   buyerId: string;
@@ -35,6 +36,7 @@ const DEAD_LETTER_STREAM = 'trades:dead-letter';
 const DB_GROUP = 'cex-db-settlement-v1';
 const CONSUMER_NAME = `${hostname()}-${process.pid}`;
 const BATCH_SIZE = 20;
+const CLAIM_IDLE_MS = 5_000;
 const DB_WORKER_ADVISORY_LOCK = '781234567890124';
 
 let shuttingDown = false;
@@ -71,20 +73,46 @@ function parsePayload<T>(raw: string | undefined, label: string): T {
 }
 
 
-async function acquireDbWorkerLease(): Promise<void> {
-  const client = await dbPool.connect();
-  leaseClient = client;
-  const result = await client.query(
-    'SELECT pg_try_advisory_lock($1::bigint) AS locked',
-    [DB_WORKER_ADVISORY_LOCK],
-  );
+async function releaseDbWorkerLease(): Promise<void> {
+  const client = leaseClient;
+  leaseClient = null;
+  if (!client) return;
 
-  if (result.rows[0]?.locked !== true) {
-    client.release();
-    leaseClient = null;
-    throw new Error(
-      '[DB_WORKER] Another settlement worker already owns the advisory lock. Run exactly one DB worker.',
+  try {
+    await client.query(
+      'SELECT pg_advisory_unlock($1::bigint)',
+      [DB_WORKER_ADVISORY_LOCK],
     );
+  } catch (error) {
+    console.error('[DB_WORKER] Advisory unlock failed:', error);
+  }
+  client.release();
+}
+
+async function acquireDbWorkerLease(): Promise<void> {
+  while (!shuttingDown) {
+    const client = await dbPool.connect();
+    try {
+      const result = await client.query(
+        'SELECT pg_try_advisory_lock($1::bigint) AS locked',
+        [DB_WORKER_ADVISORY_LOCK],
+      );
+
+      if (result.rows[0]?.locked === true) {
+        leaseClient = client;
+        console.log('[DB_WORKER] Acquired settlement advisory lock.');
+        return;
+      }
+    } catch (error) {
+      client.release();
+      throw error;
+    }
+
+    client.release();
+    console.warn(
+      '[DB_WORKER] Advisory lock is held by another instance; waiting for it to exit.',
+    );
+    await sleep(2000);
   }
 }
 
@@ -765,7 +793,7 @@ async function readClaimedTradeMessages(): Promise<StreamMessage[]> {
     TRADE_STREAM,
     DB_GROUP,
     CONSUMER_NAME,
-    0,
+    String(CLAIM_IDLE_MS),
     '0-0',
     'COUNT',
     String(BATCH_SIZE),
@@ -793,8 +821,21 @@ async function readNewTradeMessages(): Promise<StreamMessage[]> {
 }
 
 async function processTradeStream(): Promise<void> {
-  await acquireDbWorkerLease();
-  await ensureConsumerGroup();
+  while (!shuttingDown && !leaseClient) {
+    try {
+      await acquireDbWorkerLease();
+      if (shuttingDown || !leaseClient) return;
+      await ensureConsumerGroup();
+      break;
+    } catch (error) {
+      if (shuttingDown) return;
+      console.error('[DB_WORKER] Startup failed; retrying in 2s:', error);
+      await releaseDbWorkerLease();
+      await sleep(2000);
+    }
+  }
+
+  if (shuttingDown || !leaseClient) return;
   console.log(`[DB_WORKER] Consuming ${TRADE_STREAM} as ${CONSUMER_NAME}.`);
 
   while (!shuttingDown) {
@@ -816,6 +857,7 @@ async function processTradeStream(): Promise<void> {
               '[DB_WORKER] Settlement failed; message remains pending for retry:',
               error,
             );
+            await sleep(1000);
             break;
           }
         }
@@ -838,25 +880,14 @@ async function shutdownDbWorker(signal: NodeJS.Signals): Promise<void> {
       await workerTask;
     }
 
-    const client = leaseClient;
-    if (client) {
-      try {
-        await client.query(
-          'SELECT pg_advisory_unlock($1::bigint)',
-          [DB_WORKER_ADVISORY_LOCK],
-        );
-      } catch (error) {
-        console.error('[DB_WORKER] Advisory unlock failed:', error);
-      }
-      client.release();
-      leaseClient = null;
-    }
+    await releaseDbWorkerLease();
 
     try {
       await redisClient.quit();
     } catch {
       redisClient.disconnect();
     }
+    await stopHealthServer();
     await dbPool.end();
     process.exit(0);
   } catch (error) {
@@ -866,6 +897,7 @@ async function shutdownDbWorker(signal: NodeJS.Signals): Promise<void> {
 }
 
 if (process.env.NODE_ENV !== 'test') {
+  startHealthServer();
   process.on('SIGTERM', () => void shutdownDbWorker('SIGTERM'));
   process.on('SIGINT', () => void shutdownDbWorker('SIGINT'));
   const task = processTradeStream();

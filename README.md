@@ -206,7 +206,7 @@ Configure `NODE_ENV=production`, `DATABASE_URL`, and `REDIS_URL` on every backen
 - `JWT_SECRET` (minimum 32 characters)
 - `FRONTEND_ORIGINS` (comma-separated Vercel/frontend origins, e.g. `https://your-app.vercel.app`)
 
-Use Node.js 22.12 or later in the 22.x release line. Railway injects the API's `PORT`; the server requires it in production, binds `0.0.0.0:$PORT`, and exposes its health check at `/health`. PostgreSQL and Redis TLS certificate verification is enabled by default; do not disable it in production. In `NODE_ENV=production`, auth cookies automatically use `SameSite=None; Secure` for cross-site Vercel-to-Railway sessions.
+Use Node.js 22.12 or later in the 22.x release line. Railway injects `PORT` into every service. The API and the workers bind `0.0.0.0:$PORT` and serve `GET /health`, which is the path in `backend/railway.toml`. Workers listen only when Railway environment variables are present, so local `npm run dev:*` does not take the API port. Reference `DATABASE_URL` and `REDIS_URL` on CEX-API, CEX-Engine, and CEX-DB-Worker; a service missing either variable exits on startup. Use the private `*.railway.internal` URLs (they are not TLS) or a public URL with `sslmode=require`. PostgreSQL and Redis certificate verification stays enabled for TLS connections. In `NODE_ENV=production`, auth cookies automatically use `SameSite=None; Secure` for cross-site Vercel-to-Railway sessions.
 
 Run `npm run db:migrate:prod` once against the production Neon database before starting the services. Do not run `npm run db:seed` in production, and do not use `npm run dev:all` as a production start command.
 

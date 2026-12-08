@@ -4,6 +4,7 @@ import type { PoolClient } from 'pg';
 import { redisClient } from '../config/redis.js';
 import { engine } from '../engine/orderbook.js';
 import { dbPool } from '../config/db.js';
+import { startHealthServer, stopHealthServer } from '../health.js';
 
 const ORDER_STREAM = 'orders:queue';
 const TRADE_STREAM = 'trades:queue';
@@ -11,6 +12,7 @@ const ENGINE_GROUP = 'cex-engine-v1';
 const CONSUMER_NAME = `${hostname()}-${process.pid}`;
 const ENGINE_ADVISORY_LOCK = '781234567890123';
 const BATCH_SIZE = 20;
+const CLAIM_IDLE_MS = 5_000;
 
 type StreamMessage = [string, string[]];
 
@@ -72,20 +74,46 @@ function getField(fields: string[], key: string): string | undefined {
   return typeof value === 'string' ? value : undefined;
 }
 
-async function acquireEngineLease(): Promise<void> {
-  const client = await dbPool.connect();
-  leaseClient = client;
-  const result = await client.query(
-    'SELECT pg_try_advisory_lock($1::bigint) AS locked',
-    [ENGINE_ADVISORY_LOCK],
-  );
+async function releaseEngineLease(): Promise<void> {
+  const client = leaseClient;
+  leaseClient = null;
+  if (!client) return;
 
-  if (result.rows[0]?.locked !== true) {
-    client.release();
-    leaseClient = null;
-    throw new Error(
-      '[ENGINE] Another engine instance already owns the PostgreSQL advisory lock. Run exactly one matching engine.',
+  try {
+    await client.query(
+      'SELECT pg_advisory_unlock($1::bigint)',
+      [ENGINE_ADVISORY_LOCK],
     );
+  } catch (error) {
+    console.error('[ENGINE] Advisory unlock failed:', error);
+  }
+  client.release();
+}
+
+async function acquireEngineLease(): Promise<void> {
+  while (!shuttingDown) {
+    const client = await dbPool.connect();
+    try {
+      const result = await client.query(
+        'SELECT pg_try_advisory_lock($1::bigint) AS locked',
+        [ENGINE_ADVISORY_LOCK],
+      );
+
+      if (result.rows[0]?.locked === true) {
+        leaseClient = client;
+        console.log('[ENGINE] Acquired matching-engine advisory lock.');
+        return;
+      }
+    } catch (error) {
+      client.release();
+      throw error;
+    }
+
+    client.release();
+    console.warn(
+      '[ENGINE] Advisory lock is held by another instance; waiting for it to exit.',
+    );
+    await sleep(2000);
   }
 }
 
@@ -679,7 +707,7 @@ async function readClaimedOrderMessages(): Promise<StreamMessage[]> {
     ORDER_STREAM,
     ENGINE_GROUP,
     CONSUMER_NAME,
-    0,
+    String(CLAIM_IDLE_MS),
     '0-0',
     'COUNT',
     String(BATCH_SIZE),
@@ -760,19 +788,7 @@ async function shutdownWorker(signal: NodeJS.Signals): Promise<void> {
       await workerTask;
     }
 
-    const client = leaseClient as PoolClient | null;
-    if (client) {
-      try {
-        await client.query(
-          'SELECT pg_advisory_unlock($1::bigint)',
-          [ENGINE_ADVISORY_LOCK],
-        );
-      } catch (error) {
-        console.error('[ENGINE] Advisory unlock failed:', error);
-      }
-      client.release();
-      leaseClient = null;
-    }
+    await releaseEngineLease();
 
     try {
       await redisClient.quit();
@@ -780,6 +796,7 @@ async function shutdownWorker(signal: NodeJS.Signals): Promise<void> {
       redisClient.disconnect();
     }
 
+    await stopHealthServer();
     await dbPool.end();
     process.exit(0);
   } catch (error) {
@@ -789,16 +806,29 @@ async function shutdownWorker(signal: NodeJS.Signals): Promise<void> {
 }
 
 async function startWorker(): Promise<void> {
-  await acquireEngineLease();
-  await syncEngineCache();
-  await hydrateOrderbooks();
-  await ensureConsumerGroup();
+  while (!shuttingDown && !leaseClient) {
+    try {
+      await acquireEngineLease();
+      if (shuttingDown || !leaseClient) return;
+      await syncEngineCache();
+      await hydrateOrderbooks();
+      await ensureConsumerGroup();
+      break;
+    } catch (error) {
+      if (shuttingDown) return;
+      console.error('[ENGINE] Startup failed; retrying in 2s:', error);
+      await releaseEngineLease();
+      await sleep(2000);
+    }
+  }
 
+  if (shuttingDown || !leaseClient) return;
   console.log('[ENGINE] Startup recovery completed.');
   await Promise.all([publishOutboxLoop(), processOrderStream()]);
 }
 
 if (process.env.NODE_ENV !== 'test') {
+  startHealthServer();
   process.on('SIGTERM', () => void shutdownWorker('SIGTERM'));
   process.on('SIGINT', () => void shutdownWorker('SIGINT'));
 
