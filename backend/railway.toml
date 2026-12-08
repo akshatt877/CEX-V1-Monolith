@@ -3,6 +3,7 @@ builder = "RAILPACK"
 buildCommand = "npm ci --include=dev && npm run build"
 
 [deploy]
+# API and both workers serve this path. Workers bind $PORT only on Railway.
 healthcheckPath = "/health"
 restartPolicyType = "ON_FAILURE"
 restartPolicyMaxRetries = 10

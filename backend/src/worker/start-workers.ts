@@ -1,6 +1,7 @@
 import { spawn, type ChildProcess } from 'node:child_process';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { startHealthServer } from '../health.js';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -27,7 +28,7 @@ function stopChildren(signal: NodeJS.Signals): void {
 for (const worker of workers) {
   const child = spawn(process.execPath, [worker.script], {
     stdio: 'inherit',
-    env: process.env,
+    env: { ...process.env, CEX_HEALTH_SERVER: '0' },
   });
 
   children.push(child);
@@ -50,6 +51,8 @@ for (const worker of workers) {
     process.exit(code && code !== 0 ? code : 1);
   });
 }
+
+startHealthServer();
 
 process.on('SIGTERM', () => stopChildren('SIGTERM'));
 process.on('SIGINT', () => stopChildren('SIGINT'));

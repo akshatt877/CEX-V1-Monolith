@@ -7,19 +7,12 @@ import { beforeEach, describe, expect, it, vi } from 'vitest';
 const mocks = vi.hoisted(() => ({
   connect: vi.fn(),
   query: vi.fn(),
-  enqueue: vi.fn(),
 }));
 
 vi.mock('../config/db.js', () => ({
   dbPool: {
     connect: mocks.connect,
     query: mocks.query,
-  },
-}));
-
-vi.mock('../config/redis.js', () => ({
-  redisClient: {
-    xadd: mocks.enqueue,
   },
 }));
 
@@ -72,6 +65,9 @@ function configurePlacementMocks(balance: string, locked = '0') {
     if (sql.includes('UPDATE balances')) {
       return { rows: [], rowCount: 1 };
     }
+    if (sql.includes('INSERT INTO outbox_events')) {
+      return { rows: [], rowCount: 1 };
+    }
     throw new Error(`Unexpected SQL in order route test: ${sql}`);
   });
   mocks.connect.mockResolvedValue({
@@ -85,7 +81,6 @@ describe('authenticated spot order route', () => {
   beforeEach(() => {
     vi.clearAllMocks();
     process.env.JWT_SECRET = jwtSecret;
-    mocks.enqueue.mockResolvedValue('1-0');
   });
 
   it('rejects unauthenticated order requests', async () => {
@@ -127,10 +122,22 @@ describe('authenticated spot order route', () => {
       sql.includes('UPDATE balances'),
     );
     expect(reservation?.[1]).toEqual([expectedLock, '17', expectedAssetId]);
-    expect(mocks.enqueue).toHaveBeenCalledOnce();
+
+    const outboxInsert = clientQuery.mock.calls.find(([sql]) =>
+      sql.includes('INSERT INTO outbox_events'),
+    );
+    expect(outboxInsert?.[1]?.[0]).toBe('order:77');
+    expect(JSON.parse(String(outboxInsert?.[1]?.[1]))).toMatchObject({
+      id: '77',
+      userId: '17',
+      marketId: '2',
+      type: 'LIMIT',
+      side,
+    });
+    expect(clientQuery).toHaveBeenCalledWith('COMMIT');
   });
 
-  it('rejects insufficient balance without queueing the order', async () => {
+  it('rejects insufficient balance without creating an outbox event', async () => {
     const clientQuery = configurePlacementMocks('0');
     const response = await authenticatedRequest()
       .send({
@@ -144,10 +151,12 @@ describe('authenticated spot order route', () => {
     expect(response.status).toBe(400);
     expect(response.body.error).toBe('Insufficient available balance');
     expect(clientQuery).toHaveBeenCalledWith('ROLLBACK');
-    expect(mocks.enqueue).not.toHaveBeenCalled();
+    expect(
+      clientQuery.mock.calls.some(([sql]) => sql.includes('INSERT INTO outbox_events')),
+    ).toBe(false);
   });
 
-  it('reserves the quote budget for a market buy', async () => {
+  it('atomically records a market-buy order and its outbox event', async () => {
     const clientQuery = configurePlacementMocks('100');
     const response = await authenticatedRequest().send({
       marketId: 2,
@@ -161,10 +170,11 @@ describe('authenticated spot order route', () => {
       sql.includes('UPDATE balances'),
     );
     expect(reservation?.[1]).toEqual(['25.5', '17', 11]);
-    const queuedPayload = JSON.parse(
-      String(mocks.enqueue.mock.calls[0]?.[3]),
+
+    const outboxInsert = clientQuery.mock.calls.find(([sql]) =>
+      sql.includes('INSERT INTO outbox_events'),
     );
-    expect(queuedPayload).toMatchObject({
+    expect(JSON.parse(String(outboxInsert?.[1]?.[1]))).toMatchObject({
       type: 'MARKET',
       side: 'BUY',
       qty: '0',
@@ -187,10 +197,11 @@ describe('authenticated spot order route', () => {
       sql.includes('UPDATE balances'),
     );
     expect(reservation?.[1]).toEqual(['0.125', '17', 4]);
-    const queuedPayload = JSON.parse(
-      String(mocks.enqueue.mock.calls[0]?.[3]),
+
+    const outboxInsert = clientQuery.mock.calls.find(([sql]) =>
+      sql.includes('INSERT INTO outbox_events'),
     );
-    expect(queuedPayload).toMatchObject({
+    expect(JSON.parse(String(outboxInsert?.[1]?.[1]))).toMatchObject({
       type: 'MARKET',
       side: 'SELL',
       qty: '0.125',
@@ -208,6 +219,5 @@ describe('authenticated spot order route', () => {
 
     expect(response.status).toBe(400);
     expect(mocks.connect).not.toHaveBeenCalled();
-    expect(mocks.enqueue).not.toHaveBeenCalled();
   });
 });

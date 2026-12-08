@@ -3,7 +3,6 @@ node_modules/
 
 # Environment variables
 .env
-CEX\cex-monolith-v1\.env
 .env.*
 !.env.example
 frontend/.env.local
@@ -25,6 +24,7 @@ coverage/
 .turbo/
 .cache/
 .parcel-cache/
+*.rdb
 
 # Logs
 *.log
@@ -45,4 +45,4 @@ next-env.d.ts
 .vscode/
 .idea/
 *.swp
-Thumbs.db".env" 
+Thumbs.db
