@@ -1,8 +1,10 @@
+import Big from 'big.js';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
 const mocks = vi.hoisted(() => ({
   connect: vi.fn(),
-  publish: vi.fn(),
+  call: vi.fn(),
+  xadd: vi.fn(),
 }));
 
 vi.mock('../config/db.js', () => ({
@@ -11,7 +13,8 @@ vi.mock('../config/db.js', () => ({
 
 vi.mock('../config/redis.js', () => ({
   redisClient: {
-    publish: mocks.publish,
+    call: mocks.call,
+    xadd: mocks.xadd,
   },
 }));
 
@@ -28,29 +31,59 @@ describe('database worker settlement', () => {
 
   it('does not settle balances or create fills for a duplicate trade event', async () => {
     const query = vi.fn(async (sql: string, _params?: unknown[]) => {
-      if (sql === 'BEGIN' || sql === 'COMMIT') {
+      if (sql === 'BEGIN' || sql === 'COMMIT' || sql === 'ROLLBACK') {
         return { rows: [], rowCount: 0 };
       }
-      if (sql.includes('SELECT symbol, base_asset_id, quote_asset_id')) {
+      if (sql.includes('FROM markets')) {
         return {
           rows: [
             {
+              id: 2,
               symbol: 'ETH/USDT',
               base_asset_id: 4,
               quote_asset_id: 11,
+              price_precision: 2,
+              qty_precision: 5,
             },
           ],
           rowCount: 1,
         };
       }
-      if (sql.includes("side = 'BUY'")) {
-        return { rows: [{ price: '100' }], rowCount: 1 };
+      if (sql.includes('WHERE id = ANY($1::int[])')) {
+        return {
+          rows: [
+            {
+              id: 20,
+              user_id: 17,
+              stock_id: 4,
+              market_id: 2,
+              side: 'BUY',
+              type: 'LIMIT',
+              price: '100',
+              qty: '1',
+              quote_amount: null,
+              filled_qty: '0',
+              status: 'PENDING',
+            },
+            {
+              id: 21,
+              user_id: 18,
+              stock_id: 4,
+              market_id: 2,
+              side: 'SELL',
+              type: 'LIMIT',
+              price: '100',
+              qty: '1',
+              quote_amount: null,
+              filled_qty: '0',
+              status: 'PENDING',
+            },
+          ],
+          rowCount: 2,
+        };
       }
-      if (sql.includes("side = 'SELL'")) {
-        return { rows: [{ id: 21 }], rowCount: 1 };
-      }
-      if (sql.includes('INSERT INTO trades')) {
-        return { rows: [], rowCount: 0 };
+      if (sql.includes('SELECT id FROM trades')) {
+        return { rows: [{ id: 90 }], rowCount: 1 };
       }
       throw new Error(`Unexpected SQL in duplicate-trade test: ${sql}`);
     });
@@ -73,12 +106,151 @@ describe('database worker settlement', () => {
     expect(
       query.mock.calls.some(([sql]) => sql.includes('UPDATE balances')),
     ).toBe(false);
-    expect(mocks.publish).not.toHaveBeenCalled();
+    expect(
+      query.mock.calls.some(([sql]) => sql.includes('INSERT INTO outbox_events')),
+    ).toBe(false);
+  });
+
+  it('rounds cumulative buyer spend once so split fills stay within the reservation', async () => {
+    let fillCount = 0;
+    const query = vi.fn(async (sql: string, _params?: unknown[]) => {
+      if (sql === 'BEGIN' || sql === 'COMMIT' || sql === 'ROLLBACK') {
+        return { rows: [], rowCount: 0 };
+      }
+      if (sql.includes('FROM markets')) {
+        return {
+          rows: [
+            {
+              id: 2,
+              symbol: 'ETH/USDT',
+              base_asset_id: 4,
+              quote_asset_id: 11,
+              price_precision: 8,
+              qty_precision: 8,
+            },
+          ],
+          rowCount: 1,
+        };
+      }
+      if (sql.includes('WHERE id = ANY($1::int[])')) {
+        return {
+          rows: [
+            {
+              id: 20,
+              user_id: 17,
+              stock_id: 4,
+              market_id: 2,
+              side: 'BUY',
+              type: 'LIMIT',
+              price: '0.00000006',
+              qty: '0.5',
+              quote_amount: null,
+              filled_qty: ['0', '0.1', '0.2', '0.3', '0.4'][fillCount],
+              status: fillCount === 0 ? 'PENDING' : 'PARTIALLY_FILLED',
+            },
+            {
+              id: 21 + fillCount,
+              user_id: 18 + fillCount,
+              stock_id: 4,
+              market_id: 2,
+              side: 'SELL',
+              type: 'LIMIT',
+              price: '0.00000006',
+              qty: '0.1',
+              quote_amount: null,
+              filled_qty: '0',
+              status: 'PENDING',
+            },
+          ],
+          rowCount: 2,
+        };
+      }
+      if (sql.includes('SELECT id FROM trades')) {
+        return { rows: [], rowCount: 0 };
+      }
+      if (sql.includes('SUM(price * quantity)')) {
+        return {
+          rows: [
+            {
+              spent: [
+                '0',
+                '0.000000006',
+                '0.000000012',
+                '0.000000018',
+                '0.000000024',
+              ][fillCount],
+            },
+          ],
+          rowCount: 1,
+        };
+      }
+      if (sql.includes('INSERT INTO trades')) {
+        fillCount += 1;
+        return { rows: [{ id: 90 + fillCount }], rowCount: 1 };
+      }
+      if (sql.includes('INSERT INTO fills')) {
+        return { rows: [], rowCount: 1 };
+      }
+      if (sql.includes('UPDATE orders')) {
+        return { rows: [], rowCount: 2 };
+      }
+      if (sql.includes('UPDATE balances')) {
+        return { rows: [], rowCount: 1 };
+      }
+      if (sql.includes('INSERT INTO balances')) {
+        return { rows: [], rowCount: 1 };
+      }
+      if (sql.includes('outbox_events')) {
+        return { rows: [], rowCount: 1 };
+      }
+      throw new Error(`Unexpected SQL in rounding test: ${sql}`);
+    });
+    mocks.connect.mockResolvedValue({ query, release: vi.fn() });
+
+    for (let fill = 0; fill < 5; fill += 1) {
+      await persistTradeToDB({
+        buyerId: '17',
+        sellerId: String(18 + fill),
+        marketId: '2',
+        price: '0.00000006',
+        qty: '0.1',
+        buyerOrderId: '20',
+        sellerOrderId: String(21 + fill),
+      });
+    }
+
+    const buyerDebits = query.mock.calls
+      .filter(
+        ([sql, params]) =>
+          sql.includes('UPDATE balances') && params?.[2] === '17',
+      )
+      .map(([, params]) => new Big(String(params?.[0])).toFixed(8));
+    expect(buyerDebits).toEqual([
+      '0.00000001',
+      '0.00000000',
+      '0.00000001',
+      '0.00000000',
+      '0.00000001',
+    ]);
+
+    const sellerCredits = query.mock.calls
+      .filter(
+        ([sql, params]) =>
+          sql.includes('INSERT INTO balances') && params?.[1] === 11,
+      )
+      .map(([, params]) => new Big(String(params?.[2])).toFixed(8));
+    expect(sellerCredits).toEqual([
+      '0.00000001',
+      '0.00000000',
+      '0.00000001',
+      '0.00000000',
+      '0.00000001',
+    ]);
   });
 
   it('unlocks only the remaining quote reservation when cancelling a buy', async () => {
     const query = vi.fn(async (sql: string, _params?: unknown[]) => {
-      if (sql === 'BEGIN' || sql === 'COMMIT') {
+      if (sql === 'BEGIN' || sql === 'COMMIT' || sql === 'ROLLBACK') {
         return { rows: [], rowCount: 0 };
       }
       if (sql.includes('FROM orders')) {
@@ -86,7 +258,9 @@ describe('database worker settlement', () => {
           rows: [
             {
               id: 30,
+              user_id: 17,
               side: 'BUY',
+              type: 'LIMIT',
               status: 'PARTIALLY_FILLED',
               market_id: 2,
               price: '100',
@@ -109,10 +283,12 @@ describe('database worker settlement', () => {
       if (sql.includes('UPDATE orders')) {
         return { rows: [], rowCount: 1 };
       }
+      if (sql.includes('INSERT INTO outbox_events')) {
+        return { rows: [], rowCount: 1 };
+      }
       throw new Error(`Unexpected SQL in cancellation test: ${sql}`);
     });
     mocks.connect.mockResolvedValue({ query, release: vi.fn() });
-    mocks.publish.mockResolvedValue(1);
 
     await persistCancellation({
       orderId: '30',
@@ -125,12 +301,14 @@ describe('database worker settlement', () => {
     );
     expect(unlock?.[1]).toEqual(['150', '17', 11]);
     expect(query).toHaveBeenCalledWith('COMMIT');
-    expect(mocks.publish).toHaveBeenCalledOnce();
+    expect(
+      query.mock.calls.some(([sql]) => sql.includes('INSERT INTO outbox_events')),
+    ).toBe(true);
   });
 
   it('settles a market buy and releases its unspent quote budget', async () => {
     const query = vi.fn(async (sql: string, _params?: unknown[]) => {
-      if (sql === 'BEGIN' || sql === 'COMMIT') {
+      if (sql === 'BEGIN' || sql === 'COMMIT' || sql === 'ROLLBACK') {
         return { rows: [], rowCount: 0 };
       }
       if (sql.includes('FROM orders')) {
@@ -157,7 +335,7 @@ describe('database worker settlement', () => {
           rowCount: 1,
         };
       }
-      if (sql.includes('SUM(price * quantity)')) {
+      if (sql.includes('ROUND(SUM(price * quantity), 8)')) {
         return { rows: [{ spent: '20' }], rowCount: 1 };
       }
       if (sql.includes('UPDATE balances')) {
@@ -166,10 +344,12 @@ describe('database worker settlement', () => {
       if (sql.includes('UPDATE orders')) {
         return { rows: [], rowCount: 1 };
       }
+      if (sql.includes('INSERT INTO outbox_events')) {
+        return { rows: [], rowCount: 1 };
+      }
       throw new Error(`Unexpected SQL in market-finalization test: ${sql}`);
     });
     mocks.connect.mockResolvedValue({ query, release: vi.fn() });
-    mocks.publish.mockResolvedValue(1);
 
     await finalizeMarketOrder({
       orderId: '45',
@@ -186,12 +366,14 @@ describe('database worker settlement', () => {
     );
     expect(finalOrderUpdate?.[1]).toEqual(['CANCELLED', '45', '17', '2']);
     expect(query).toHaveBeenCalledWith('COMMIT');
-    expect(mocks.publish).toHaveBeenCalledOnce();
+    expect(
+      query.mock.calls.some(([sql]) => sql.includes('INSERT INTO outbox_events')),
+    ).toBe(true);
   });
 
   it('does not release funds again when a market result is replayed', async () => {
     const query = vi.fn(async (sql: string) => {
-      if (sql === 'BEGIN' || sql === 'COMMIT') {
+      if (sql === 'BEGIN' || sql === 'COMMIT' || sql === 'ROLLBACK') {
         return { rows: [], rowCount: 0 };
       }
       if (sql.includes('FROM orders')) {
@@ -218,7 +400,9 @@ describe('database worker settlement', () => {
     expect(query.mock.calls.some(([sql]) => sql.includes('UPDATE balances'))).toBe(
       false,
     );
-    expect(mocks.publish).not.toHaveBeenCalled();
+    expect(query.mock.calls.some(([sql]) => sql.includes('INSERT INTO outbox_events'))).toBe(
+      false,
+    );
     expect(query).toHaveBeenCalledWith('COMMIT');
   });
 });

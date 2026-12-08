@@ -154,4 +154,47 @@ describe('OrderbookEngine', () => {
       }),
     ).toEqual([]);
   });
+  it('uses the resting bid price when an incoming sell order crosses it', () => {
+    const engine = new OrderbookEngine();
+    engine.addOrder(order('resting-bid', '6', 'BUY', '105', '1'));
+    engine.addOrder(order('incoming-ask', '6', 'SELL', '100', '1'));
+
+    const matches = engine.matchOrders('6', 'incoming-ask');
+
+    expect(matches).toMatchObject([
+      {
+        buyerOrderId: 'resting-bid',
+        sellerOrderId: 'incoming-ask',
+        price: '105',
+        qty: '1',
+      },
+    ]);
+  });
+
+  it('prevents self-trading by cancelling the incoming limit order', () => {
+    const engine = new OrderbookEngine();
+    engine.addOrder({
+      ...order('resting-ask', '7', 'SELL', '100', '1'),
+      userId: 'same-user',
+    });
+    engine.addOrder({
+      ...order('incoming-bid', '7', 'BUY', '110', '1'),
+      userId: 'same-user',
+    });
+
+    expect(engine.matchOrders('7', 'incoming-bid')).toEqual([]);
+    expect(engine.drainSelfTradeCancellations()).toEqual([
+      {
+        orderId: 'incoming-bid',
+        userId: 'same-user',
+        marketId: '7',
+        side: 'BUY',
+      },
+    ]);
+    expect(engine.getDepthSnapshot('7').bids).toEqual([]);
+    expect(engine.getDepthSnapshot('7').asks).toEqual([
+      { price: '100', totalQty: '1' },
+    ]);
+  });
+
 });

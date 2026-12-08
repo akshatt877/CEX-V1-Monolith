@@ -160,7 +160,7 @@ Set the start command per Railway service:
 - API service: `npm run start:api`
 - Combined workers service: `npm run start:workers` (or separate services using `npm run start:engine` and `npm run start:db`)
 
-Configure `NODE_ENV=production`, `DATABASE_URL`, and `REDIS_URL` on every backend service. The API service also needs:
+Configure `NODE_ENV=production`, `DATABASE_URL`, and `REDIS_URL` on every backend service. `DB_POOL_MAX` is optional (default `5`) and must be at least `2` because each worker holds a PostgreSQL connection for its advisory lock while running queries. The API service also needs:
 - `JWT_SECRET` (minimum 32 characters)
 - `FRONTEND_ORIGINS` (comma-separated Vercel/frontend origins, e.g. `https://your-app.vercel.app`)
 

@@ -199,3 +199,29 @@ CREATE INDEX IF NOT EXISTS idx_trades_market_executed
     ON trades(market_id, executed_at DESC);
 CREATE UNIQUE INDEX IF NOT EXISTS idx_trades_order_pair
     ON trades(buyer_order_id, seller_order_id);
+
+
+CREATE TABLE IF NOT EXISTS outbox_events (
+    id BIGSERIAL UNIQUE NOT NULL,
+    event_key TEXT PRIMARY KEY,
+    destination VARCHAR(8) NOT NULL
+        CHECK (destination IN ('STREAM', 'CHANNEL')),
+    target VARCHAR(100) NOT NULL,
+    event_type VARCHAR(40) NOT NULL,
+    payload JSONB NOT NULL,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    published_at TIMESTAMPTZ,
+    processed_at TIMESTAMPTZ,
+    attempts INTEGER NOT NULL DEFAULT 0 CHECK (attempts >= 0),
+    last_error TEXT,
+    CONSTRAINT check_outbox_target_not_empty CHECK (length(trim(target)) > 0)
+);
+
+CREATE INDEX IF NOT EXISTS idx_outbox_pending
+    ON outbox_events(id)
+    WHERE processed_at IS NULL;
+
+CREATE INDEX IF NOT EXISTS idx_orders_market_open_created
+    ON orders(market_id, created_at, id)
+    WHERE status IN ('PENDING', 'PARTIALLY_FILLED')
+      AND type = 'LIMIT';

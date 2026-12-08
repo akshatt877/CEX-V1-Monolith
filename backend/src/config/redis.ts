@@ -1,43 +1,124 @@
-// this file ensures that entire app shares one pipe to redis so that for every new request new connection need not to be setup 
 
-import {Redis} from 'ioredis';
+import { Redis } from 'ioredis';
 import dotenv from 'dotenv';
 import path from 'path';
 import { fileURLToPath } from 'url';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
-dotenv.config({path: path.resolve(__dirname , '../../../.env')});
 
-//for default redis port in development; require REDIS_URL explicitly in production
+// Load root .env (local development only).
+dotenv.config({
+    path: path.resolve(__dirname, '../../../.env'),
+});
+
+const isProduction = process.env.NODE_ENV === 'production';
 const configuredRedisUrl = process.env.REDIS_URL?.trim();
-if (!configuredRedisUrl && process.env.NODE_ENV === 'production') {
-    console.error('CRITICAL ERROR : REDIS_URL environment variable is missing in production');
-    process.exit(1);
+
+if (!configuredRedisUrl && isProduction) {
+    throw new Error(
+        '[REDIS] REDIS_URL environment variable is missing in production.'
+    );
 }
+
 const redisUrl = configuredRedisUrl || 'redis://127.0.0.1:6379';
 const useTls = redisUrl.startsWith('rediss://');
 
-export const  redisClient = new Redis(redisUrl, {
-    maxRetriesPerRequest : null,
+if (
+    isProduction &&
+    !redisUrl.startsWith('redis://') &&
+    !redisUrl.startsWith('rediss://')
+) {
+    throw new Error('[REDIS] Invalid REDIS_URL protocol.');
+}
+
+export const redisClient = new Redis(redisUrl, {
+    // Connection reliability.
+    connectTimeout: 10000,
+    keepAlive: 10000,
+
+    // Retry failed requests while Redis reconnects.
+    maxRetriesPerRequest: null,
+
+    // Wait until Redis is ready before processing commands.
     enableReadyCheck: true,
+
+    // TLS configuration for rediss:// URLs.
     ...(useTls
         ? {
             tls: {
-                rejectUnauthorized: process.env.REDIS_TLS_REJECT_UNAUTHORIZED !== 'false',
+                rejectUnauthorized:
+                    process.env.REDIS_TLS_REJECT_UNAUTHORIZED !== 'false',
             },
         }
         : {}),
-    retryStrategy(times: number){
-        // to connect again if redis crashes
-        return Math.min(times * 50 , 2000);
+
+    // Reconnection strategy.
+    retryStrategy(times: number) {
+        const delay = Math.min(times * 100, 2000);
+
+        console.warn(
+            `[REDIS] Reconnecting attempt ${times} in ${delay}ms.`
+        );
+
+        return delay;
+    },
+});
+
+// Redis connection lifecycle events.
+redisClient.on('connect', () => {
+    console.log('[REDIS] TCP connection established.');
+});
+
+redisClient.on('ready', () => {
+    console.log('[REDIS] Redis is ready to accept commands.');
+});
+
+redisClient.on('reconnecting', (delay: number) => {
+    console.warn(`[REDIS] Reconnecting in ${delay}ms.`);
+});
+
+redisClient.on('error', (error: Error) => {
+    console.error('[REDIS] Connection error:', error.message);
+});
+
+redisClient.on('close', () => {
+    console.warn('[REDIS] Connection closed.');
+});
+
+// Explicit Redis connectivity verification.
+export async function verifyRedisConnection(): Promise<void> {
+    if (redisClient.status !== 'ready') {
+        await new Promise<void>((resolve, reject) => {
+            const timeout = setTimeout(() => {
+                cleanup();
+                reject(new Error('[REDIS] Connection readiness timed out.'));
+            }, 15000);
+
+            const onReady = () => {
+                cleanup();
+                resolve();
+            };
+
+            const cleanup = () => {
+                clearTimeout(timeout);
+                redisClient.off('ready', onReady);
+            };
+
+            redisClient.once('ready', onReady);
+
+            // Handle an already-ready connection.
+            if (redisClient.status === 'ready') {
+                onReady();
+            }
+        });
     }
-});
 
-redisClient.on('connect' , ()=> {
-    console.log('Redis Connected Successfully');
-});
+    const response = await redisClient.ping();
 
-redisClient.on('error' , (err:any) => {
-    console.error('Redis Connection Error:' , err);
-})
+    if (response !== 'PONG') {
+        throw new Error('[REDIS] Redis health verification failed.');
+    }
+
+    console.log('[REDIS] Connection verified successfully.');
+}

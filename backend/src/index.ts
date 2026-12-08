@@ -45,7 +45,7 @@ const portCandidates = isProduction
         ...Array.from({ length: 11 }, (_, index) => 3000 + index),
     ])];
 
-const frontendOrigins = (process.env.FRONTEND_ORIGINS ?? 'http://localhost:3001')
+const frontendOrigins = (process.env.FRONTEND_ORIGINS ?? 'https://cex-v1-monolith.vercel.app')
     .split(',')
     .map((origin) => origin.trim().replace(/\/+$/, ''))
     .filter(Boolean);
