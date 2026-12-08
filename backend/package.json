@@ -10,7 +10,14 @@
     "dev:engine": "tsx watch src/worker/worker.ts",
     "dev:db": "tsx watch src/worker/db-worker.ts",
     "dev:all": "concurrently -n \"API,ENGINE,DB\" -c \"blue,green,magenta\" \"npm run dev:api\" \"npm run dev:engine\" \"npm run dev:db\"",
-    "test": "vitest run"
+    "test": "vitest run",
+    "build": "node -e \"const fs = require('node:fs'); fs.rmSync('dist', { recursive: true, force: true });\" && tsc -p tsconfig.build.json && node -e \"const fs = require('node:fs'); fs.copyFileSync('src/db/init.sql', 'dist/db/init.sql');\"",
+    "db:migrate:prod": "node dist/db/migrate.js",
+    "start": "node dist/index.js",
+    "start:api": "node dist/index.js",
+    "start:engine": "node dist/worker/worker.js",
+    "start:db": "node dist/worker/db-worker.js",
+    "start:workers": "node dist/worker/start-workers.js"
   },
   "keywords": [],
   "author": "",
@@ -45,5 +52,8 @@
     "tsx": "^4.23.13",
     "typescript": "^6.0.3",
     "vitest": "^5.1.2"
+  },
+  "engines": {
+    "node": ">=22.12.0 <23.0.0"
   }
 }

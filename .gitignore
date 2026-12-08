@@ -11,6 +11,9 @@ frontend/.env.test.local
 frontend/.env.production.local
 .vercel/
 
+# Local Redis data
+/dump.rdb
+
 # Build output
 backend/dist/
 frontend/.next/

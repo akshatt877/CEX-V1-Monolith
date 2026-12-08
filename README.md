@@ -16,14 +16,16 @@ Vaultline is a college/resume spot-exchange demo built with a Next.js terminal, 
 
 ### Configure the backend
 
-Copy the root `.env.example` to `.env`. Set:
+Use Node.js 22.12 or later in the 22.x release line for backend development and deployment.
+
+Copy `backend/.env.example` (or the root `.env.example`) to the project root as `.env`. Set:
 
 - `DATABASE_URL` to the Neon PostgreSQL connection string.
 - `REDIS_URL` to a reachable Redis instance.
 - `JWT_SECRET` to a random secret of at least 32 characters.
 - `FRONTEND_ORIGINS` to the frontend origin, normally `http://localhost:3001`.
 - `DB_SSL_REJECT_UNAUTHORIZED=true` to validate the PostgreSQL server certificate.
-- `PORT` is the preferred API/WebSocket port (default `3000`); if occupied, the backend tries ports `3000-3010`.
+- `PORT` is the preferred local API/WebSocket port (default `3000`). Production requires Railway's injected `PORT` and binds to `0.0.0.0` without scanning other ports.
 
 Keep `.env` out of Git and do not put credentials in frontend `NEXT_PUBLIC_` variables.
 
@@ -59,8 +61,10 @@ This starts the frontend at `http://localhost:3001` and the API, matching worker
 From the repository root in PowerShell, the same startup command is:
 
 ```powershell
-npm --prefix .\frontend run dev
+npm start
 ```
+
+This starts the frontend at `http://localhost:3001` along with the API, matching worker, and database worker.
 
 For a first-time setup, install both packages and prepare the database before starting:
 
@@ -69,7 +73,7 @@ npm --prefix .\backend install
 npm --prefix .\frontend install
 npm --prefix .\backend run db:migrate
 npm --prefix .\backend run db:seed
-npm --prefix .\frontend run dev
+npm start
 ```
 
 The repository does not include Dockerfiles or a Compose file. PostgreSQL and Redis must be reachable at the `DATABASE_URL` and `REDIS_URL` in the root `.env`; Docker is not part of the current startup command.
@@ -185,3 +189,29 @@ npm run db:seed
 ```
 
 The schema is defined in [backend/src/db/init.sql](backend/src/db/init.sql).
+
+## Railway deployment
+
+Create separate Railway services for the API (`CEX-API`) and matching/settlement workers (or separate `engine` and `db-worker` services), each with the service **Root Directory** set to `backend`. `backend/railway.toml` configures the Railpack build command:
+
+```bash
+npm ci --include=dev && npm run build
+```
+
+Set the start command per Railway service:
+- API service: `npm run start:api`
+- Combined workers service: `npm run start:workers` (or separate services using `npm run start:engine` and `npm run start:db`)
+
+Configure `NODE_ENV=production`, `DATABASE_URL`, and `REDIS_URL` on every backend service. `DB_POOL_MAX` is optional (default `5`) and must be at least `2` because each worker holds a PostgreSQL connection for its advisory lock while running queries. The API service also needs:
+- `JWT_SECRET` (minimum 32 characters)
+- `FRONTEND_ORIGINS` (comma-separated Vercel/frontend origins, e.g. `https://your-app.vercel.app`)
+
+Use Node.js 22.12 or later in the 22.x release line. Railway injects the API's `PORT`; the server requires it in production, binds `0.0.0.0:$PORT`, and exposes its health check at `/health`. PostgreSQL and Redis TLS certificate verification is enabled by default; do not disable it in production. In `NODE_ENV=production`, auth cookies automatically use `SameSite=None; Secure` for cross-site Vercel-to-Railway sessions.
+
+Run `npm run db:migrate:prod` once against the production Neon database before starting the services. Do not run `npm run db:seed` in production, and do not use `npm run dev:all` as a production start command.
+
+## Vercel deployment (Frontend)
+
+Create a Vercel project with **Root Directory** set to `frontend` and framework preset **Next.js**. Configure:
+- `NEXT_PUBLIC_API_BASE_URL` = your Railway API HTTPS URL (e.g. `https://cex-api-production.up.railway.app`)
+- Optional `NEXT_PUBLIC_WS_URL` = matching `wss://` URL (defaults to `NEXT_PUBLIC_API_BASE_URL` with `https` replaced by `wss`)

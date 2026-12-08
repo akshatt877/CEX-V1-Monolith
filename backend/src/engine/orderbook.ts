@@ -9,6 +9,7 @@ export interface Order {
   filled: string;
   side: 'BUY' | 'SELL';
   type: 'LIMIT' | 'MARKET';
+  createdAt?: string;
 }
 
 export interface AssetBalances {
@@ -50,14 +51,68 @@ interface RestingOrderRow {
   filled_qty: string | number | null;
   side: Order['side'];
   type: Order['type'];
+  created_at?: string | Date;
+}
+
+type Priority = {
+  createdAt: number;
+  sequence: number;
+};
+
+
+function roundedQuoteValue(price: Big, quantity: Big): Big {
+  return price.times(quantity).round(8, Big.roundHalfUp);
+}
+
+function maxAffordableQuantity(
+  price: Big,
+  quoteBudget: Big,
+  availableQuantity: Big,
+  quantityPrecision: number,
+): Big {
+  const scale = new Big(10).pow(quantityPrecision);
+  let high = quoteBudget
+    .div(price)
+    .times(scale)
+    .round(0, Big.roundDown);
+  const availableUnits = availableQuantity
+    .times(scale)
+    .round(0, Big.roundDown);
+
+  if (high.gt(availableUnits)) high = availableUnits;
+
+  let low = new Big(0);
+  while (low.lt(high)) {
+    const middle = low.plus(high).plus(1).div(2).round(0, Big.roundDown);
+    const candidate = middle.div(scale);
+    if (roundedQuoteValue(price, candidate).lte(quoteBudget)) {
+      low = middle;
+    } else {
+      high = middle.minus(1);
+    }
+  }
+
+  return low.div(scale);
 }
 
 export class OrderbookEngine {
   private readonly books = new Map<string, MarketBook>();
+  private readonly priorities = new Map<string, Priority>();
+  private nextSequence = 0;
+  private readonly selfTradeCancellations: Array<{
+    orderId: string;
+    userId: string;
+    marketId: string;
+    side: 'BUY' | 'SELL';
+  }> = [];
   public balances: UserBalances = {};
 
   constructor() {
-    console.log('Core Orderbook Engine is initiated in memory');
+    console.log('[ENGINE] In-memory order book initialized.');
+  }
+
+  private orderKey(marketId: string, orderId: string): string {
+    return `${marketId}:${orderId}`;
   }
 
   private getBook(marketId: string): MarketBook {
@@ -69,30 +124,92 @@ export class OrderbookEngine {
     return book;
   }
 
+  private getPriority(order: Order): Priority {
+    const key = this.orderKey(order.marketId, order.id);
+    let priority = this.priorities.get(key);
+    if (!priority) {
+      const parsed = order.createdAt ? new Date(order.createdAt).getTime() : NaN;
+      priority = {
+        createdAt: Number.isFinite(parsed) ? parsed : Date.now(),
+        sequence: this.nextSequence++,
+      };
+      this.priorities.set(key, priority);
+    }
+    return priority;
+  }
+
+  private comparePriority(a: Order, b: Order): number {
+    const pa = this.getPriority(a);
+    const pb = this.getPriority(b);
+    return pa.createdAt - pb.createdAt || pa.sequence - pb.sequence;
+  }
+
   private sortBook(book: MarketBook): void {
-    book.bids.sort((a, b) => new Big(b.price).cmp(a.price));
-    book.asks.sort((a, b) => new Big(a.price).cmp(b.price));
+    book.bids.sort((a, b) => {
+      const priceOrder = new Big(b.price).cmp(a.price);
+      return priceOrder || this.comparePriority(a, b);
+    });
+    book.asks.sort((a, b) => {
+      const priceOrder = new Big(a.price).cmp(b.price);
+      return priceOrder || this.comparePriority(a, b);
+    });
+  }
+
+  private validateOrder(order: Order): void {
+    if (
+      !order.id ||
+      !order.userId ||
+      !order.marketId ||
+      (order.side !== 'BUY' && order.side !== 'SELL') ||
+      order.type !== 'LIMIT'
+    ) {
+      throw new Error('Invalid resting limit order');
+    }
+
+    const price = new Big(order.price);
+    const qty = new Big(order.qty);
+    const filled = new Big(order.filled);
+
+    if (!price.gt('0') || !qty.gt('0') || filled.lt('0') || filled.gte(qty)) {
+      throw new Error('Limit order price, quantity, or filled quantity is invalid');
+    }
   }
 
   public initializeUserSpace(userId: string, symbol: string): void {
-    if (!this.balances[userId]) {
-      this.balances[userId] = {};
-    }
+    if (!this.balances[userId]) this.balances[userId] = {};
     if (!this.balances[userId][symbol]) {
       this.balances[userId][symbol] = { available: '0', locked: '0' };
     }
   }
 
-  public addOrder(order: Order): void {
-    order.price = new Big(order.price).toString();
-    order.qty = new Big(order.qty).toString();
-    order.filled = new Big(order.filled).toString();
+  public addOrder(order: Order): boolean {
+    this.validateOrder(order);
+
     const book = this.getBook(order.marketId);
-    (order.side === 'BUY' ? book.bids : book.asks).push(order);
+    if (
+      book.bids.some((item) => item.id === order.id) ||
+      book.asks.some((item) => item.id === order.id)
+    ) {
+      return false;
+    }
+
+    const normalized: Order = {
+      ...order,
+      price: new Big(order.price).toString(),
+      qty: new Big(order.qty).toString(),
+      filled: new Big(order.filled).toString(),
+    };
+
+    this.getPriority(normalized);
+    (normalized.side === 'BUY' ? book.bids : book.asks).push(normalized);
     this.sortBook(book);
+    return true;
   }
 
-  public matchOrders(marketId: string): MatchResult[] {
+  public matchOrders(
+    marketId: string,
+    incomingOrderId?: string,
+  ): MatchResult[] {
     const book = this.getBook(marketId);
     this.sortBook(book);
     const matches: MatchResult[] = [];
@@ -104,15 +221,45 @@ export class OrderbookEngine {
     ) {
       const bestBid = book.bids[0];
       const bestAsk = book.asks[0];
+      if (bestBid.userId === bestAsk.userId) {
+        const cancelledOrder =
+          incomingOrderId === bestBid.id
+            ? bestBid
+            : incomingOrderId === bestAsk.id
+              ? bestAsk
+              : this.comparePriority(bestBid, bestAsk) > 0
+                ? bestBid
+                : bestAsk;
+
+        this.cancelOrder(cancelledOrder.id, cancelledOrder.side, marketId);
+        this.selfTradeCancellations.push({
+          orderId: cancelledOrder.id,
+          userId: cancelledOrder.userId,
+          marketId,
+          side: cancelledOrder.side,
+        });
+        continue;
+      }
+
       const bidRemaining = new Big(bestBid.qty).minus(bestBid.filled);
       const askRemaining = new Big(bestAsk.qty).minus(bestAsk.filled);
       const matchQuantity = bidRemaining.lte(askRemaining)
         ? bidRemaining
         : askRemaining;
-      const matchPrice = bestAsk.price;
+
+      const maker =
+        incomingOrderId === bestBid.id
+          ? bestAsk
+          : incomingOrderId === bestAsk.id
+            ? bestBid
+            : this.comparePriority(bestBid, bestAsk) <= 0
+              ? bestBid
+              : bestAsk;
+      const matchPrice = maker.price;
 
       bestBid.filled = new Big(bestBid.filled).plus(matchQuantity).toString();
       bestAsk.filled = new Big(bestAsk.filled).plus(matchQuantity).toString();
+
       matches.push({
         marketId,
         buyerOrderId: bestBid.id,
@@ -127,11 +274,26 @@ export class OrderbookEngine {
         sellerTotalFilled: bestAsk.filled,
       });
 
-      if (new Big(bestBid.filled).eq(bestBid.qty)) book.bids.shift();
-      if (new Big(bestAsk.filled).eq(bestAsk.qty)) book.asks.shift();
+      if (new Big(bestBid.filled).eq(bestBid.qty)) {
+        book.bids.shift();
+        this.priorities.delete(this.orderKey(marketId, bestBid.id));
+      }
+      if (new Big(bestAsk.filled).eq(bestAsk.qty)) {
+        book.asks.shift();
+        this.priorities.delete(this.orderKey(marketId, bestAsk.id));
+      }
     }
 
     return matches;
+  }
+
+  public drainSelfTradeCancellations(): Array<{
+    orderId: string;
+    userId: string;
+    marketId: string;
+    side: 'BUY' | 'SELL';
+  }> {
+    return this.selfTradeCancellations.splice(0);
   }
 
   public executeMarketOrder(
@@ -145,33 +307,50 @@ export class OrderbookEngine {
       qtyPrecision: number;
     },
   ): MatchResult[] {
+    if (
+      !order.id ||
+      !order.userId ||
+      !order.marketId ||
+      !Number.isInteger(order.qtyPrecision) ||
+      order.qtyPrecision < 0 ||
+      order.qtyPrecision > 18
+    ) {
+      throw new Error('Invalid market order');
+    }
+
     const book = this.getBook(order.marketId);
     this.sortBook(book);
     const matches: MatchResult[] = [];
 
     if (order.side === 'BUY') {
-      if (!order.quoteAmount) {
-        throw new Error('Market buy orders require a quote amount');
+      if (!order.quoteAmount || !new Big(order.quoteAmount).gt('0')) {
+        throw new Error('Market buy orders require a positive quote amount');
       }
 
       let remainingQuote = new Big(order.quoteAmount);
       let totalFilled = new Big('0');
+
       while (remainingQuote.gt('0') && book.asks[0]) {
         const bestAsk = book.asks[0];
+        if (bestAsk.userId === order.userId) break;
         const askRemaining = new Big(bestAsk.qty).minus(bestAsk.filled);
-        const affordableQty = remainingQuote
-          .div(bestAsk.price)
-          .round(order.qtyPrecision, Big.roundDown);
-        const matchQuantity = affordableQty.lte(askRemaining)
-          ? affordableQty
-          : askRemaining;
+        const matchQuantity = maxAffordableQuantity(
+          new Big(bestAsk.price),
+          remainingQuote,
+          askRemaining,
+          order.qtyPrecision,
+        );
+
         if (!matchQuantity.gt('0')) break;
 
+        const tradeValue = roundedQuoteValue(
+          new Big(bestAsk.price),
+          matchQuantity,
+        );
         bestAsk.filled = new Big(bestAsk.filled).plus(matchQuantity).toString();
         totalFilled = totalFilled.plus(matchQuantity);
-        remainingQuote = remainingQuote.minus(
-          new Big(bestAsk.price).times(matchQuantity),
-        );
+        remainingQuote = remainingQuote.minus(tradeValue);
+
         matches.push({
           marketId: order.marketId,
           buyerOrderId: order.id,
@@ -185,20 +364,33 @@ export class OrderbookEngine {
           buyerTotalFilled: totalFilled.toString(),
           sellerTotalFilled: bestAsk.filled,
         });
-        if (new Big(bestAsk.filled).eq(bestAsk.qty)) book.asks.shift();
+
+        if (new Big(bestAsk.filled).eq(bestAsk.qty)) {
+          book.asks.shift();
+          this.priorities.delete(this.orderKey(order.marketId, bestAsk.id));
+        }
       }
     } else {
-      let remainingQty = new Big(order.qty);
+      const requestedQty = new Big(order.qty);
+      if (!requestedQty.gt('0')) {
+        throw new Error('Market sell orders require a positive quantity');
+      }
+
+      let remainingQty = requestedQty;
       let totalFilled = new Big('0');
+
       while (remainingQty.gt('0') && book.bids[0]) {
         const bestBid = book.bids[0];
+        if (bestBid.userId === order.userId) break;
         const bidRemaining = new Big(bestBid.qty).minus(bestBid.filled);
         const matchQuantity = remainingQty.lte(bidRemaining)
           ? remainingQty
           : bidRemaining;
+
         bestBid.filled = new Big(bestBid.filled).plus(matchQuantity).toString();
         remainingQty = remainingQty.minus(matchQuantity);
         totalFilled = totalFilled.plus(matchQuantity);
+
         matches.push({
           marketId: order.marketId,
           buyerOrderId: bestBid.id,
@@ -212,7 +404,11 @@ export class OrderbookEngine {
           buyerTotalFilled: bestBid.filled,
           sellerTotalFilled: totalFilled.toString(),
         });
-        if (new Big(bestBid.filled).eq(bestBid.qty)) book.bids.shift();
+
+        if (new Big(bestBid.filled).eq(bestBid.qty)) {
+          book.bids.shift();
+          this.priorities.delete(this.orderKey(order.marketId, bestBid.id));
+        }
       }
     }
 
@@ -228,15 +424,17 @@ export class OrderbookEngine {
       ? [[marketId, this.books.get(marketId)] as const]
       : [...this.books.entries()];
 
-    for (const [, book] of books) {
+    for (const [bookMarketId, book] of books) {
       if (!book) continue;
       const queues = side
         ? [side === 'BUY' ? book.bids : book.asks]
         : [book.bids, book.asks];
+
       for (const queue of queues) {
         const orderIndex = queue.findIndex((order) => order.id === orderId);
         if (orderIndex !== -1) {
           queue.splice(orderIndex, 1);
+          this.priorities.delete(this.orderKey(bookMarketId, orderId));
           return true;
         }
       }
@@ -294,6 +492,9 @@ export class OrderbookEngine {
       filled: String(order.filled_qty ?? '0'),
       side: order.side,
       type: order.type,
+      ...(order.created_at
+        ? { createdAt: (order.created_at instanceof Date ? order.created_at : new Date(String(order.created_at))).toISOString() }
+        : {}),
     });
   }
 }

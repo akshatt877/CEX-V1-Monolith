@@ -1,34 +1,94 @@
+
 import dotenv from 'dotenv';
 import path from 'path';
 import { fileURLToPath } from 'url';
 import pg from 'pg';
 
-
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
-// Load the root .env file here too so dbPool can see the string
-dotenv.config({ path: path.resolve(__dirname, '../../../.env') }); // 1st .. indicates go outside src 2nd indicates go outside src 3rd indicates go outside backend and then u will gate env
+// Load root .env (local development only).
+dotenv.config({
+    path: path.resolve(__dirname, '../../../.env'),
+});
 
+const { Pool } = pg;
 
-const {Pool} = pg;
+const isProduction = process.env.NODE_ENV === 'production';
+const connectionString = process.env.DATABASE_URL?.trim();
 
-const connectionString = process.env.DATABASE_URL;
+if (!connectionString) {
+    throw new Error(
+        '[DATABASE] DATABASE_URL environment variable is missing.'
+    );
+}
 
-if(!connectionString){
-    console.error("CRITICAL ERROR : DATABASE_URL environment variable is missing ");
-    process.exit(1);
+// Production database connections should use SSL.
+// Keep certificate verification enabled by default.
+const useSsl = !connectionString.includes('sslmode=disable');
+
+const poolMax = Number(process.env.DB_POOL_MAX || 5);
+
+if (!Number.isInteger(poolMax) || poolMax < 2 || poolMax > 50) {
+    throw new Error(
+        '[DATABASE] DB_POOL_MAX must be between 2 and 50; workers need a connection for their advisory lock and another for queries.',
+    );
 }
 
 export const dbPool = new Pool({
-    connectionString: process.env.DATABASE_URL,
-    ssl:{
-        rejectUnauthorized: process.env.DB_SSL_REJECT_UNAUTHORIZED === 'true',
-    },
-    max:10,
-    idleTimeoutMillis:30000,
-    connectionTimeoutMillis: 30000,
-})
-dbPool.on('error',(err) => {
-    console.error("Unexpected database error on an idle pool connection",err);
-})
+    connectionString,
+
+    ...(useSsl
+        ? {
+            ssl: {
+                rejectUnauthorized:
+                    process.env.DB_SSL_REJECT_UNAUTHORIZED !== 'false',
+            },
+        }
+        : {}),
+
+    // Connection pool configuration.
+    max: poolMax,
+    min: 0,
+
+    // Release idle connections.
+    idleTimeoutMillis: 30000,
+
+    // Maximum time to establish a connection.
+    connectionTimeoutMillis: 10000,
+
+    // TCP keepalive.
+    keepAlive: true,
+
+    // Identify this application in PostgreSQL.
+    application_name: 'CEX-Backend',
+});
+
+// Verify database connectivity before accepting traffic.
+export async function verifyDatabaseConnection(): Promise<void> {
+    const client = await dbPool.connect();
+
+    try {
+        await client.query('SELECT 1');
+        console.log('[DATABASE] PostgreSQL connection verified successfully.');
+    } finally {
+        client.release();
+    }
+}
+
+// Monitor unexpected errors on idle pool connections.
+dbPool.on('error', (error) => {
+    console.error(
+        '[DATABASE] Unexpected error on an idle pool connection:',
+        error
+    );
+});
+
+// Pool monitoring.
+dbPool.on('connect', () => {
+    console.log('[DATABASE] New PostgreSQL connection established.');
+});
+
+dbPool.on('remove', () => {
+    console.log('[DATABASE] PostgreSQL connection removed from pool.');
+});

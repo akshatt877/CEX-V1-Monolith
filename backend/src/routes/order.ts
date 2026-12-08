@@ -1,8 +1,8 @@
 import { Router, type Request, type Response } from 'express';
 import Big from 'big.js';
+import type { PoolClient } from 'pg';
 import { z } from 'zod';
 import { dbPool } from '../config/db.js';
-import { redisClient } from '../config/redis.js';
 import {
   getAuthenticatedUserId,
   requireAuth,
@@ -59,6 +59,26 @@ function decimalPlaces(value: string): number {
   return value.split('.')[1]?.length ?? 0;
 }
 
+function integerDigits(value: string): number {
+  return value.split('.')[0]?.replace(/^0+/, '').length ?? 0;
+}
+
+function isNumeric28_8(value: string): boolean {
+  return integerDigits(value) <= 20 && decimalPlaces(value) <= 8;
+}
+
+async function rollbackQuietly(
+  client: PoolClient,
+  transactionOpen: boolean,
+): Promise<void> {
+  if (!transactionOpen) return;
+  try {
+    await client.query('ROLLBACK');
+  } catch (rollbackError) {
+    console.error('[ORDERS] Transaction rollback failed:', rollbackError);
+  }
+}
+
 router.post('/', async (req: Request, res: Response): Promise<void> => {
   const parsed = orderSchema.safeParse(req.body);
   if (!parsed.success) {
@@ -77,6 +97,7 @@ router.post('/', async (req: Request, res: Response): Promise<void> => {
   let price = '0';
   let qty = '0';
   let quoteAmount: string | null = null;
+
   if (parsed.data.type === 'LIMIT') {
     price = parsed.data.price;
     qty = parsed.data.qty;
@@ -85,6 +106,18 @@ router.post('/', async (req: Request, res: Response): Promise<void> => {
   } else {
     qty = parsed.data.qty;
   }
+
+  if (
+    !isNumeric28_8(price) ||
+    !isNumeric28_8(qty) ||
+    (quoteAmount !== null && !isNumeric28_8(quoteAmount))
+  ) {
+    res.status(400).json({
+      error: 'Price, quantity, or quote amount exceeds NUMERIC(28,8) limits',
+    });
+    return;
+  }
+
   const client = await dbPool.connect();
   let transactionOpen = false;
 
@@ -101,20 +134,21 @@ router.post('/', async (req: Request, res: Response): Promise<void> => {
       [marketId],
     );
     const market = marketResult.rows[0];
+
     if (!market) {
       throw new OrderRequestError('Active market not found', 404);
     }
+
     if (
       (type === 'LIMIT' &&
-        (decimalPlaces(price) > market.price_precision ||
-          decimalPlaces(qty) > market.qty_precision)) ||
+        (decimalPlaces(price) > Number(market.price_precision) ||
+          decimalPlaces(qty) > Number(market.qty_precision))) ||
       (type === 'MARKET' &&
         side === 'SELL' &&
-        decimalPlaces(qty) > market.qty_precision) ||
-      (quoteAmount !== null && decimalPlaces(quoteAmount) > 8)
+        decimalPlaces(qty) > Number(market.qty_precision))
     ) {
       throw new OrderRequestError(
-        'Price, quantity, or quote amount exceeds the supported precision',
+        'Price or quantity exceeds the market precision',
         400,
       );
     }
@@ -129,6 +163,15 @@ router.post('/', async (req: Request, res: Response): Promise<void> => {
           : new Big(price).times(qty)
         : new Big(qty);
 
+    const normalizedReservation = amountToLock.toFixed();
+    if (
+      !amountToLock.gt('0') ||
+      integerDigits(normalizedReservation) > 20 ||
+      decimalPlaces(normalizedReservation) > 8
+    ) {
+      throw new OrderRequestError('Order reservation exceeds supported balance precision', 400);
+    }
+
     const balanceResult = await client.query(
       `SELECT total_amount, locked_amount
        FROM balances
@@ -137,6 +180,7 @@ router.post('/', async (req: Request, res: Response): Promise<void> => {
       [userId, assetIdToLock],
     );
     const balance = balanceResult.rows[0];
+
     if (!balance) {
       throw new OrderRequestError('Balance record not found for this asset', 400);
     }
@@ -148,12 +192,16 @@ router.post('/', async (req: Request, res: Response): Promise<void> => {
       throw new OrderRequestError('Insufficient available balance', 400);
     }
 
-    await client.query(
+    const reservationResult = await client.query(
       `UPDATE balances
        SET locked_amount = locked_amount + $1::numeric
-       WHERE user_id = $2 AND asset_id = $3`,
+       WHERE user_id = $2 AND asset_id = $3
+         AND total_amount - locked_amount >= $1::numeric`,
       [amountToLock.toString(), userId, assetIdToLock],
     );
+    if (reservationResult.rowCount !== 1) {
+      throw new OrderRequestError('Insufficient available balance', 400);
+    }
 
     const orderResult = await client.query(
       `INSERT INTO orders
@@ -172,91 +220,32 @@ router.post('/', async (req: Request, res: Response): Promise<void> => {
         quoteAmount,
       ],
     );
+
     const orderId = String(orderResult.rows[0].id);
     const orderPayload = {
       id: orderId,
-      userId,
+      userId: String(userId),
       stockId: String(baseAssetId),
       marketId: String(marketId),
-      marketSymbol: market.symbol,
+      marketSymbol: String(market.symbol),
       price,
       qty,
       quoteAmount,
-      qtyPrecision: market.qty_precision,
+      qtyPrecision: Number(market.qty_precision),
       filled: '0',
       side,
       type,
     };
 
+    await client.query(
+      `INSERT INTO outbox_events
+         (event_key, destination, target, event_type, payload)
+       VALUES ($1, 'STREAM', 'orders:queue', 'orderData', $2::jsonb)`,
+      [`order:${orderId}`, JSON.stringify(orderPayload)],
+    );
+
     await client.query('COMMIT');
     transactionOpen = false;
-
-    try {
-      await redisClient.xadd(
-        'orders:queue',
-        '*',
-        'orderData',
-        JSON.stringify(orderPayload),
-      );
-    } catch (queueError) {
-      console.error('Order queue enqueue failed; compensating database write:', queueError);
-      try {
-        await client.query('BEGIN');
-        transactionOpen = true;
-        const orderLockResult = await client.query(
-          `SELECT id, side, market_id, stock_id, price, qty,
-                  type, quote_amount
-           FROM orders
-           WHERE id = $1 AND user_id = $2 AND status = 'PENDING'
-           FOR UPDATE`,
-          [orderId, userId],
-        );
-        const savedOrder = orderLockResult.rows[0];
-        if (!savedOrder) {
-          throw new Error('Pending order could not be found for compensation');
-        }
-
-        const unlockAmount =
-          savedOrder.type === 'MARKET' && side === 'BUY'
-            ? new Big(String(savedOrder.quote_amount))
-            : side === 'BUY'
-              ? new Big(String(savedOrder.price)).times(String(savedOrder.qty))
-              : new Big(String(savedOrder.qty));
-        const unlockAsset =
-          side === 'BUY' ? quoteAssetId : baseAssetId;
-        const unlockResult = await client.query(
-          `UPDATE balances
-           SET locked_amount = locked_amount - $1::numeric
-           WHERE user_id = $2 AND asset_id = $3
-             AND locked_amount >= $1::numeric`,
-          [unlockAmount.toString(), userId, unlockAsset],
-        );
-        if (unlockResult.rowCount !== 1) {
-          throw new Error('Reserved funds could not be released');
-        }
-        await client.query(
-          `UPDATE orders
-           SET status = 'CANCELLED'
-           WHERE id = $1 AND user_id = $2`,
-          [orderId, userId],
-        );
-        await client.query('COMMIT');
-        transactionOpen = false;
-      } catch (compensationError) {
-        if (transactionOpen) {
-          await client.query('ROLLBACK');
-          transactionOpen = false;
-        }
-        console.error('Order enqueue compensation failed:', compensationError);
-        res.status(500).json({
-          error: 'Order queue failed and reserved funds need reconciliation',
-        });
-        return;
-      }
-
-      res.status(503).json({ error: 'Order could not be queued; funds were released' });
-      return;
-    }
 
     res.status(201).json({
       success: true,
@@ -266,15 +255,14 @@ router.post('/', async (req: Request, res: Response): Promise<void> => {
       symbol: market.symbol,
     });
   } catch (error) {
-    if (transactionOpen) {
-      await client.query('ROLLBACK');
-      transactionOpen = false;
-    }
+    await rollbackQuietly(client, transactionOpen);
+
     if (error instanceof OrderRequestError) {
       res.status(error.statusCode).json({ error: error.message });
       return;
     }
-    console.error('Order placement failed:', error);
+
+    console.error('[ORDERS] Order placement failed:', error);
     res.status(500).json({ error: 'Unable to place order' });
   } finally {
     client.release();
@@ -296,7 +284,7 @@ router.get('/open', async (_req: Request, res: Response): Promise<void> => {
     );
     res.status(200).json({ success: true, orders: result.rows });
   } catch (error) {
-    console.error('Error fetching open orders:', error);
+    console.error('[ORDERS] Error fetching open orders:', error);
     res.status(500).json({ error: 'Unable to fetch open orders' });
   }
 });
@@ -307,11 +295,16 @@ router.get('/history', async (_req: Request, res: Response): Promise<void> => {
     const result = await dbPool.query(
       `SELECT o.id, o.market_id, m.symbol AS market_symbol,
               o.side, o.type, o.price, o.qty,
-              LEAST(o.qty, GREATEST(o.filled_qty, execution.filled_qty)) AS filled_qty,
+              CASE
+                WHEN o.type = 'MARKET' AND o.side = 'BUY'
+                  THEN o.filled_qty
+                ELSE LEAST(o.qty, GREATEST(o.filled_qty, execution.filled_qty))
+              END AS filled_qty,
               CASE
                 WHEN o.status IN ('PENDING', 'PARTIALLY_FILLED')
                   AND execution.filled_qty > 0
                 THEN CASE
+                  WHEN o.type = 'MARKET' AND o.side = 'BUY' THEN 'PARTIALLY_FILLED'
                   WHEN execution.filled_qty >= o.qty THEN 'FILLED'
                   ELSE 'PARTIALLY_FILLED'
                 END
@@ -336,7 +329,7 @@ router.get('/history', async (_req: Request, res: Response): Promise<void> => {
     );
     res.status(200).json({ success: true, orders: result.rows });
   } catch (error) {
-    console.error('Error fetching order history:', error);
+    console.error('[ORDERS] Error fetching order history:', error);
     res.status(500).json({ error: 'Unable to fetch order history' });
   }
 });
@@ -344,47 +337,75 @@ router.get('/history', async (_req: Request, res: Response): Promise<void> => {
 router.delete('/:id', async (req: Request, res: Response): Promise<void> => {
   const userId = getAuthenticatedUserId(res);
   const orderId = req.params.id;
+
   if (typeof orderId !== 'string' || !/^\d+$/.test(orderId)) {
     res.status(400).json({ error: 'Invalid order ID' });
     return;
   }
 
+  const client = await dbPool.connect();
+  let transactionOpen = false;
+
   try {
-    const orderResult = await dbPool.query(
+    await client.query('BEGIN');
+    transactionOpen = true;
+
+    const orderResult = await client.query(
       `SELECT id, market_id, side, type, status
        FROM orders
-       WHERE id = $1 AND user_id = $2`,
+       WHERE id = $1 AND user_id = $2
+       FOR UPDATE`,
       [orderId, userId],
     );
     const order = orderResult.rows[0];
+
     if (!order) {
-      res.status(404).json({ error: 'Order not found' });
-      return;
+      throw new OrderRequestError('Order not found', 404);
     }
     if (order.type === 'MARKET') {
-      res.status(409).json({ error: 'Market orders cannot be cancelled after submission' });
-      return;
+      throw new OrderRequestError(
+        'Market orders cannot be cancelled after submission',
+        409,
+      );
     }
     if (!['PENDING', 'PARTIALLY_FILLED'].includes(order.status)) {
-      res.status(409).json({ error: 'Order is no longer open' });
+      throw new OrderRequestError('Order is no longer open', 409);
+    }
+
+    const cancelPayload = {
+      orderId: String(order.id),
+      userId: String(userId),
+      marketId: String(order.market_id),
+      side: order.side,
+    };
+
+    await client.query(
+      `INSERT INTO outbox_events
+         (event_key, destination, target, event_type, payload)
+       VALUES ($1, 'STREAM', 'orders:queue', 'cancelData', $2::jsonb)
+       ON CONFLICT (event_key) DO NOTHING`,
+      [`cancel:${orderId}`, JSON.stringify(cancelPayload)],
+    );
+
+    await client.query('COMMIT');
+    transactionOpen = false;
+
+    res.status(202).json({
+      success: true,
+      message: 'Cancellation queued',
+    });
+  } catch (error) {
+    await rollbackQuietly(client, transactionOpen);
+
+    if (error instanceof OrderRequestError) {
+      res.status(error.statusCode).json({ error: error.message });
       return;
     }
 
-    await redisClient.xadd(
-      'orders:queue',
-      '*',
-      'cancelData',
-      JSON.stringify({
-        orderId: String(order.id),
-        userId,
-        marketId: String(order.market_id),
-        side: order.side,
-      }),
-    );
-    res.status(202).json({ success: true, message: 'Cancellation queued' });
-  } catch (error) {
-    console.error('Failed to queue order cancellation:', error);
-    res.status(503).json({ error: 'Unable to queue cancellation' });
+    console.error('[ORDERS] Failed to queue order cancellation:', error);
+    res.status(500).json({ error: 'Unable to queue cancellation' });
+  } finally {
+    client.release();
   }
 });
 
